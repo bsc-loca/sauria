@@ -1,10 +1,11 @@
 # SAURIA - Systolic Array tensor Unit for aRtificial Intelligence Acceleration
 
-SAURIA is a Convolutional Neural Network (CNN) accelerator based on an output stationary (OS) systolic array with on-chip, on-the-fly convolution lowering, written entirely in SystemVerilog. 
+SAURIA is a Convolutional Neural Network (CNN) accelerator based on an output stationary (OS) systolic array with on-chip, on-the-fly convolution lowering, written entirely in SystemVerilog.
 
 The accelerator can natively compute convolution and general matrix-matrix multiplication (GEMM) operations of any shape and size. The architecture is parametric and can be configured to use different systolic array shapes and sizes, local memory shapes, and arithmetic formats, but it has been tested extensively using FP16 arithmetic and an array of shape 8x16 (128 PEs).
 
-Maintainer: Jordi Fornt Mas (jordi.fornt@bsc.es)
+Maintainer: Jordi Fornt Mas (jordi.fornt.mas@gmail.com)
+Maintainer: Miquel Rodríguez (miquel.rodriguez@bsc.es)
 
 <img src="diagram.svg" width="750">
 
@@ -51,8 +52,8 @@ If you use SAURIA in your work, you can cite the following paper:
 ```
 @ARTICLE{sauria2023,
   author={Fornt, Jordi and Fontova-Musté, Pau and Caro, Martí and Abella, Jaume and Moll, Francesc and Altet, Josep and Studer, Christoph},
-  journal={IEEE Transactions on Very Large Scale Integration (VLSI) Systems}, 
-  title={An Energy-Efficient GeMM-Based Convolution Accelerator With On-the-Fly im2col}, 
+  journal={IEEE Transactions on Very Large Scale Integration (VLSI) Systems},
+  title={An Energy-Efficient GeMM-Based Convolution Accelerator With On-the-Fly im2col},
   year={2023},
   volume={31},
   number={11},
@@ -62,7 +63,7 @@ If you use SAURIA in your work, you can cite the following paper:
 
 ## Contributing
 
-If you would like to contribute to SAURIA, please contact jordi.fornt@bsc.es.
+If you would like to contribute to SAURIA, please contact jordi.fornt.mas@gmail.com.
 
 ## Licensing
 

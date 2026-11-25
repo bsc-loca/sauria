@@ -1,0 +1,4225 @@
+\documentclass[a4paper,10pt]{article}
+
+%PACKAGES
+\usepackage{paralist}
+\usepackage{chngpage}
+\usepackage[table,dvipsnames]{xcolor}
+\usepackage[T1]{fontenc}
+\usepackage{parskip}
+\usepackage[colorlinks=true]{hyperref}
+\usepackage{svg}
+\hypersetup{allcolors=magenta}
+\setlength{\headsep}{1.5cm}
+\usepackage{float}
+\usepackage{listings}
+\frenchspacing
+\usepackage{hhline}
+\usepackage[hmargin=0.75in,vmargin={0.6in,0.6in},head=75pt,foot=45pt,left=2.5cm,right=2.5cm,includefoot=false,footskip=20pt]{geometry}
+
+%PAGE NUMBERING SETTINGS
+\pagestyle{plain}
+
+%CUSTOM COMMANDS
+\newcolumntype{M}[1]{>{\centering\arraybackslash}m{#1}}
+\newcolumntype{R}[1]{>{\raggedleft\arraybackslash}m{#1}}
+
+\newcommand{\nocontentsline}[3]{}
+\newcommand{\tocless}[2]{\bgroup\let\addcontentsline=\nocontentsline#1{#2}\egroup}
+
+\newcommand{\envskip}{\vspace{0pt}}
+
+%TITLE
+\title{\huge \textbf{SAURIA Register Documentation}}
+\author{\textit{JORDI FORNT} \and \textit{MIQUEL RODRÍGUEZ}}
+\date{Last revised: \today}
+
+\begin{document}
+% -------------------------------------------------------------------------
+\maketitle
+% -------------------------------------------------------------------------
+\section{Notation} \label{sec:notation}
+A convolution operation involves three data tensors: a 3D input feature map tensor (also referred to
+as input or activation tensor), a 4D weight tensor (also referred to as filter or kernel tensor) and
+a 3D partial sums tensor (also referred to as output or output feature map tensor).
+
+The tensors initially reside in main memory (typically an off-chip DRAM) and are transferred
+to/from SAURIA by the DMA engine. SAURIA features three independent local memories to store the
+tensors while performing a computation. Since their capacity is limited, tensors that exceed the
+size of the memories are processed in \textbf{tiles}. SAURIA's main controller coordinates this
+process until the full output tensor has been computed and stored in main memory.
+
+The following figure shows the notation used for the three tensors.
+
+\begin{figure}[H]
+\centering
+\includesvg[inkscapelatex=false, width=0.8\textwidth]{img/local_tensor_nomenclature.svg}
+\caption{Notation used for the local tensor dimensions}
+\label{fig:sauria_tensor_notation}
+\end{figure}
+
+\hyperref[tab:sauria_further_notation]{Table~\ref*{tab:sauria_further_notation}} provides the
+definition of some other important symbols related to the convolution operation. All variables are
+defined for the local tensors but have analogous versions for the full tensors stored in main
+memory.
+
+\begin{table}[H]
+\centering
+    \begin{adjustwidth}{-4.5mm}{-0mm}
+    \begin{tabular}{|c|c|c|p{1.5mm}|c|c|c|}
+        \hhline{---~---}
+        \textbf{Symbol} & \textbf{Meaning} & \textbf{Value} & \cellcolor{white}
+        & \textbf{Symbol} & \textbf{Meaning} & \textbf{Value} \\ \hhline{---~---}
+
+        $d$ & Dilation Coefficient & Config. input && $s$ & Strides Coefficient & Config. input \\
+        \hhline{---~---}
+
+        $X_{used}$ & Array columns active & Config. input && $Y_{used}$ & Array rows active &
+        Config. input \\ \hhline{---~---}
+
+        $K_{w_{Eff}}$
+        & \begin{tabular}[c]{@{}c@{}}Effective kernel width\\(after dilation)\end{tabular}
+        & \hyperref[eq:eff_kernel]{Eq. \ref{eq:eff_kernel}} && $K_{h_{Eff}}$
+        & \begin{tabular}[c]{@{}c@{}}Effective kernel height\\(after dilation)\end{tabular}
+        & \hyperref[eq:eff_kernel]{Eq. \ref{eq:eff_kernel}} \\ \hhline{---~---}
+
+        $W_{out_{Eff}}$
+        & \begin{tabular}[c]{@{}c@{}}Effective output width\\(after strides)\end{tabular}
+        & \hyperref[eq:eff_output]{Eq. \ref{eq:eff_output}} && $H_{out_{Eff}}$
+        & \begin{tabular}[c]{@{}c@{}}Effective output height\\(after strides)\end{tabular}
+        & \hyperref[eq:eff_output]{Eq. \ref{eq:eff_output}} \\ \hhline{---~---}
+\end{tabular}
+\end{adjustwidth}
+\caption{\raggedright{Further notation definitions and how their values are determined}}
+\label{tab:sauria_further_notation}
+\end{table}
+
+The following equations define the relationship between the IFmap and PSum tensor shapes, the kernel
+size and their strides and dilation coefficients.
+
+\begin{equation} \label{eq:eff_kernel}
+K_{w_{Eff}} = 1 + d \cdot (K_w - 1), \hspace{1cm} K_{h_{Eff}} = 1 + d \cdot (K_h - 1)
+\end{equation}
+\begin{equation} \label{eq:eff_output}
+W_{out_{Eff}} = 1 + s \cdot (W_{out} - 1), \hspace{1cm} H_{out_{Eff}} = 1 + s \cdot (H_{out} - 1)
+\end{equation}
+\begin{equation} \label{eq:input_output_relationship}
+W_{in} = W_{out_{Eff}} + K_{w_{Eff}} - 1, \hspace{1cm} H_{in} = H_{out_{Eff}} + K_{h_{Eff}} - 1
+\end{equation}
+
+% -------------------------------------------------------------------------
+\newpage
+
+\section{SAURIA Configuration Registers} \label{sec:sauria_conf_regs}
+SAURIA can operate in 3 different modes:
+\begin{itemize}
+    \item \textbf{Standalone Convolution Engine:} direct control over the compute engine only. In
+        this mode, SAURIA performs one operation with the contents of its local memories, and the
+        user must manage the memory transfers explicitly (via DMA or the configuration interface).
+    \item \textbf{Standalone DMA Engine:} direct control over the DMA only, without performing
+        computations. This mode can also be used to transfer between two main memory regions.
+    \item \textbf{End-to-End Convolution Accelerator:} full operation (convolution/matrix-matrix
+        multiplication) with tensors of arbitrary shape stored in main memory. The control of the
+        tensor tiling and DMA transfers is handled automatically by the hardware.
+\end{itemize}
+The mode used depends on which configuration registers are being written. Configuring and triggering
+the Controller registers (see\hyperref[sec:ctrl_regs]{~\ref*{sec:ctrl_regs}}) performs an end-to-end
+convolution, while configuring the Accelerator
+(see\hyperref[sec:sauria_regs]{~\ref*{sec:sauria_regs}}) or DMA
+(see\hyperref[sec:sauria_dma_regs]{~\ref*{sec:sauria_dma_regs}}) registers sets up a standalone
+operation of the respective type.
+
+\bigskip
+
+Depending on the selected SAURIA configuration, \textbf{the width of the Accelerator register
+signals may vary}, consequently affecting the total number of registers. The register count can be
+calculated as follows:
+\begin{equation}
+    \texttt{ACC\_REGS} = \lceil \texttt{NBITS}_{CON}/32 \rceil + \lceil \texttt{NBITS}_{IFM}/32
+    \rceil + \lceil \texttt{NBITS}_{WEI}/32 \rceil + \lceil \texttt{NBITS}_{PSM}/32 \rceil
+\end{equation}
+Where the total number of bits ($\texttt{NBITS}$) required for each region is determined by the following
+expressions: \\
+\begin{equation}
+    \makebox[0.8\linewidth][l]{$\texttt{NBITS}_{CON} = \texttt{IDX\_W}_{IFM} + 2 \cdot
+    \texttt{IDX\_W}_{PSM} + \texttt{THRES\_W} + 2$}
+\end{equation}
+\begin{equation}
+    \makebox[0.8\linewidth][l]{$\texttt{NBITS}_{ACT} = \texttt{Y} + 10 \cdot \texttt{IDX\_W}_{IFM} +
+    \texttt{DIL\_PAT\_W} + \texttt{Y} \cdot \texttt{PARAMS\_W}$}
+\end{equation}
+\begin{equation}
+    \makebox[0.8\linewidth][l]{$\texttt{NBITS}_{WEI} = \texttt{X} + 6 \cdot \texttt{IDX\_W}_{WEI} + 1$}
+\end{equation}
+\begin{equation}
+    \makebox[0.8\linewidth][l]{$\texttt{NBITS}_{PSM} = 9 \cdot \texttt{IDX\_W}_{PSM} + \texttt{PARAMS\_W} + 1$}
+\end{equation}
+Additionally, the calculations above also rely on the following expressions: \\
+\begin{equation}
+    \makebox[0.8\linewidth][l]{$\texttt{IDX\_W}_{IFM} = \lceil \log_2 (\texttt{DEPTH}_{IFM}) \rceil + \lceil \log_2 (\texttt{Y})
+    \rceil + 1$}
+\end{equation}
+\begin{equation}
+    \makebox[0.8\linewidth][l]{$\texttt{IDX\_W}_{WEI} = \lceil \log_2 (\texttt{DEPTH}_{WEI}) \rceil + \lceil \log_2 (\texttt{X})
+    \rceil + 1$}
+\end{equation}
+\begin{equation}
+    \makebox[0.8\linewidth][l]{$\texttt{IDX\_W}_{PSM} = \lceil \log_2 (\texttt{DEPTH}_{PSM}) \rceil + \lceil \log_2 (\texttt{Y})
+    \rceil + 1$}
+\end{equation}
+
+\hyperref[tab:reg_count_notation]{Table~\ref*{tab:reg_count_notation}} provides the definition of
+all symbols used in these expressions.
+\begin{table}[H]
+\centering
+    \begin{tabular}{|M{1.6cm}|M{5cm}|p{1.5mm}|M{1.6cm}|M{5cm}|}
+        \hhline{--~--}
+        \textbf{Symbol} & \textbf{Meaning} & & \textbf{Symbol} & \textbf{Meaning} \\
+        \hhline{--~--}
+        $\texttt{X}$ & Number of rows on the systolic array &&
+        $\texttt{Y}$ & Number of columns on the systolic array
+        \\ \hhline{--~--}
+        $\texttt{NBITS}$ & Total number of bits of a region &&
+        $\texttt{IDX\_W}$ & Width of the signals of a region
+        \\ \hhline{--~--}
+        $\texttt{THRES\_W}$ & \hyperref[sec:sauria_regs_8]{Negligence threshold} width &&
+        $\texttt{DIL\_PAT\_W}$ & \hyperref[sec:sauria_regs_13]{Dilation pattern} width
+        \\ \hhline{--~--}
+        $\texttt{PARAMS\_W}$ & Parametric control width &&
+        $\texttt{DEPTH}$ & Memory depth
+        \\ \hhline{--~--}
+\end{tabular}
+\caption{Notation used for calculating the number of registers in the Accelerator Region}
+\label{tab:reg_count_notation}
+\end{table}
+
+The following subsections detail the signal and register mapping for an \textbf{example 8x16
+configuration}.
+
+% -------------------------------------------------------------------------
+\newpage
+\tocless\subsection{\hyperref[sec:Memories]{SAURIA Controller Register Mapping} \label{sec:ctrl_regs}}
+\renewcommand{\contentsname}{SAURIA Controller Register Mapping}
+\addcontentsline{toc}{subsection}{\protect\numberline{\thesubsection}\contentsname}
+
+\begin{table}[H]
+    \begin{tabular}{lll}
+        \textbf{Region Offset:} & & 0x4400\_0000 \\
+        \textbf{Region Mask:}   & & 0xFFFF\_F000 \\
+    \end{tabular}
+\end{table}
+
+\vspace{3mm}
+
+\rowcolors{2}{white}{}
+\begin{table}[H]
+	\label{tab:ctrl_register_summary}
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{|M{15mm}|m{44mm}|m{40.5mm}|M{20mm}|M{21mm}|}
+			\hline
+			\textbf{Offset} & \textbf{Register} & \textbf{Name} & \textbf{Access} & \textbf{Reset} \\ \hline
+            0x0 & \hyperref[sec:ctrl_regs_0]{Main Control} &
+            \hyperref[sec:ctrl_regs_0]{MAIN\_CTRL} & Read-write & 0x0000\_0000 \\ \hline
+            0x8 & \hyperref[sec:ctrl_regs_1]{Interrupt Enable} &
+            \hyperref[sec:ctrl_regs_1]{INTR\_EN} & Read-write & 0x0000\_0000  \\ \hline
+            0xC & \hyperref[sec:ctrl_regs_2]{Interrupt Status} &
+            \hyperref[sec:ctrl_regs_2]{INTR\_STATUS} & Read-write & 0x0000\_0000 \\ \hline
+            0x10 & \hyperref[sec:conv_til_0]{Convolution Tiling Config 0} &
+            \hyperref[sec:conv_til_0]{CONV\_TILING[0]} & Read-write & 0x0000\_0000 \\ \hline
+            0x14 & \hyperref[sec:conv_til_1]{Convolution Tiling Config 1} &
+            \hyperref[sec:conv_til_1]{CONV\_TILING[1]} & Read-write & 0x0000\_0000 \\ \hline
+            0x18 & \hyperref[sec:conv_til_2]{Convolution Tiling Config 2} &
+            \hyperref[sec:conv_til_2]{CONV\_TILING[2]} & Read-write & 0x0000\_0000 \\ \hline
+            0x1C & \hyperref[sec:conv_til_3]{Convolution Tiling Config 3} &
+            \hyperref[sec:conv_til_3]{CONV\_TILING[3]} & Read-write & 0x0000\_0000 \\ \hline
+            0x20 & \hyperref[sec:conv_til_4]{Convolution Tiling Config 4} &
+            \hyperref[sec:conv_til_4]{CONV\_TILING[4]} & Read-write & 0x0000\_0000 \\ \hline
+            0x24 & \hyperref[sec:conv_til_5]{Convolution Tiling Config 5} &
+            \hyperref[sec:conv_til_5]{CONV\_TILING[5]} & Read-write & 0x0000\_0000 \\ \hline
+            0x28 & \hyperref[sec:conv_til_6]{Convolution Tiling Config 6} &
+            \hyperref[sec:conv_til_6]{CONV\_TILING[6]} & Read-write & 0x0000\_0000 \\ \hline
+            0x2C & \hyperref[sec:conv_til_7]{Convolution Tiling Config 7} &
+            \hyperref[sec:conv_til_7]{CONV\_TILING[7]} & Read-write & 0x0000\_0000 \\ \hline
+            0x30 & \hyperref[sec:conv_til_8]{Convolution Tiling Config 8} &
+            \hyperref[sec:conv_til_8]{CONV\_TILING[8]} & Read-write & 0x0000\_0000 \\ \hline
+            0x34 & \hyperref[sec:conv_til_9]{Convolution Tiling Config 9} &
+            \hyperref[sec:conv_til_9]{CONV\_TILING[9]} & Read-write & 0x0000\_0000 \\ \hline
+            0x38 & \hyperref[sec:conv_til_10]{Convolution Tiling Config 10} &
+            \hyperref[sec:conv_til_10]{CONV\_TILING[10]} & Read-write & 0x0000\_0000 \\ \hline
+            0x3C & \hyperref[sec:conv_til_11]{Convolution Tiling Config 11} &
+            \hyperref[sec:conv_til_11]{CONV\_TILING[11]} & Read-write & 0x0000\_0000 \\ \hline
+            0x40 & \hyperref[sec:conv_til_12]{Convolution Tiling Config 12} &
+            \hyperref[sec:conv_til_12]{CONV\_TILING[12]} & Read-write & 0x0000\_0000 \\ \hline
+            0x44 & \hyperref[sec:conv_til_13]{Convolution Tiling Config 13} &
+            \hyperref[sec:conv_til_13]{CONV\_TILING[13]} & Read-write & 0x0000\_0000 \\ \hline
+            0x48 & \hyperref[sec:conv_til_14]{Convolution Tiling Config 14} &
+            \hyperref[sec:conv_til_14]{CONV\_TILING[14]} & Read-write & 0x0000\_0000 \\ \hline
+            0x4C & \hyperref[sec:conv_til_15]{Convolution Tiling Config 15} &
+            \hyperref[sec:conv_til_15]{CONV\_TILING[15]} & Read-write & 0x0000\_0000 \\ \hline
+            0x50 & \hyperref[sec:conv_til_16]{Convolution Tiling Config 16} &
+            \hyperref[sec:conv_til_16]{CONV\_TILING[16]} & Read-write & 0x0000\_0000 \\ \hline
+            0x54 & \hyperref[sec:conv_til_17]{Convolution Tiling Config 17} &
+            \hyperref[sec:conv_til_17]{CONV\_TILING[17]} & Read-write & 0x0000\_0000 \\ \hline
+            0x58 & \hyperref[sec:conv_til_18]{Convolution Tiling Config 18} &
+            \hyperref[sec:conv_til_18]{CONV\_TILING[18]} & Read-write & 0x0000\_0000 \\ \hline
+            0x5C & \hyperref[sec:conv_til_19]{Convolution Tiling Config 19} &
+            \hyperref[sec:conv_til_19]{CONV\_TILING[19]} & Read-write & 0x0000\_0000 \\ \hline
+            0x60 & \hyperref[sec:conv_til_20]{Convolution Tiling Config 20} &
+            \hyperref[sec:conv_til_20]{CONV\_TILING[20]} & Read-write & 0x0000\_0000 \\ \hline
+            0x64 & \hyperref[sec:conv_til_21]{Convolution Tiling Config 21} &
+            \hyperref[sec:conv_til_21]{CONV\_TILING[21]} & Read-write & 0x0000\_0000 \\ \hline
+            0x68 & \hyperref[sec:accel_regs]{Accelerator Config 0} &
+            \hyperref[sec:accel_regs]{ACCEL\_CONFIG[0]} & Read-write & 0x0000\_0000 \\ \hline
+            0x6C & \hyperref[sec:accel_regs]{Accelerator Config 1} &
+            \hyperref[sec:accel_regs]{ACCEL\_CONFIG[1]} & Read-write & 0x0000\_0000 \\ \hline
+            0x70 & \hyperref[sec:accel_regs]{Accelerator Config 2} &
+            \hyperref[sec:accel_regs]{ACCEL\_CONFIG[2]} & Read-write & 0x0000\_0000 \\ \hline
+            0x74 & \hyperref[sec:accel_regs]{Accelerator Config 3} &
+            \hyperref[sec:accel_regs]{ACCEL\_CONFIG[3]} & Read-write & 0x0000\_0000 \\ \hline
+            0x78 & \hyperref[sec:accel_regs]{Accelerator Config 4} &
+            \hyperref[sec:accel_regs]{ACCEL\_CONFIG[4]} & Read-write & 0x0000\_0000 \\ \hline
+            0x7C & \hyperref[sec:accel_regs]{Accelerator Config 5} &
+            \hyperref[sec:accel_regs]{ACCEL\_CONFIG[5]} & Read-write & 0x0000\_0000 \\ \hline
+            0x80 & \hyperref[sec:accel_regs]{Accelerator Config 6} &
+            \hyperref[sec:accel_regs]{ACCEL\_CONFIG[6]} & Read-write & 0x0000\_0000 \\ \hline
+            0x84 & \hyperref[sec:accel_regs]{Accelerator Config 7} &
+            \hyperref[sec:accel_regs]{ACCEL\_CONFIG[7]} & Read-write & 0x0000\_0000 \\ \hline
+            0x88 & \hyperref[sec:accel_regs]{Accelerator Config 8} &
+            \hyperref[sec:accel_regs]{ACCEL\_CONFIG[8]} & Read-write & 0x0000\_0000 \\ \hline
+            0x8C & \hyperref[sec:accel_regs]{Accelerator Config 9} &
+            \hyperref[sec:accel_regs]{ACCEL\_CONFIG[9]} & Read-write & 0x0000\_0000 \\ \hline
+            0x90 & \hyperref[sec:accel_regs]{Accelerator Config 10} &
+            \hyperref[sec:accel_regs]{ACCEL\_CONFIG[10]} & Read-write & 0x0000\_0000 \\ \hline
+            0x94 & \hyperref[sec:accel_regs]{Accelerator Config 11} &
+            \hyperref[sec:accel_regs]{ACCEL\_CONFIG[11]} & Read-write & 0x0000\_0000 \\ \hline
+            0x98 & \hyperref[sec:accel_regs]{Accelerator Config 12} &
+            \hyperref[sec:accel_regs]{ACCEL\_CONFIG[12]} & Read-write & 0x0000\_0000 \\ \hline
+            0x9C & \hyperref[sec:accel_regs]{Accelerator Config 13} &
+            \hyperref[sec:accel_regs]{ACCEL\_CONFIG[13]} & Read-write & 0x0000\_0000 \\ \hline
+            0xA0 & \hyperref[sec:accel_regs]{Accelerator Config 14} &
+            \hyperref[sec:accel_regs]{ACCEL\_CONFIG[14]} & Read-write & 0x0000\_0000 \\ \hline
+            0xA4 & \hyperref[sec:accel_regs]{Accelerator Config 15} &
+            \hyperref[sec:accel_regs]{ACCEL\_CONFIG[15]} & Read-write & 0x0000\_0000 \\ \hline
+            0xA8 & \hyperref[sec:accel_regs]{Accelerator Config 16} &
+            \hyperref[sec:accel_regs]{ACCEL\_CONFIG[16]} & Read-write & 0x0000\_0000 \\ \hline
+            0xAC & \hyperref[sec:accel_regs]{Accelerator Config 17} &
+            \hyperref[sec:accel_regs]{ACCEL\_CONFIG[17]} & Read-write & 0x0000\_0000 \\ \hline
+            0xB0 & \hyperref[sec:accel_regs]{Accelerator Config 18} &
+            \hyperref[sec:accel_regs]{ACCEL\_CONFIG[18]} & Read-write & 0x0000\_0000 \\ \hline
+            0xB4 & \hyperref[sec:accel_regs]{Accelerator Config 19} &
+            \hyperref[sec:accel_regs]{ACCEL\_CONFIG[19]} & Read-write & 0x0000\_0000 \\ \hline
+		\end{tabular}
+		\caption{\raggedright{SAURIA Controller Register Mapping}}
+	\end{adjustwidth}
+\end{table}
+\rowcolors{2}{white}{white}
+
+% ***************************************************** 0x0
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Main Control Register}} \label{sec:ctrl_regs_0}
+\renewcommand{\contentsname}{Main Control Register}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:ctrl_regs_0}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & MAIN\_CTRL \\
+		\textbf{Offset:} & 0x0 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{DONE} & \multicolumn{1}{|M{16mm}|}{START} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{START [self-cleared]: Starts a computation}}
+\end{itemize}
+When set to \texttt{1}, a new computation will start if currently idle. This bit is automatically
+cleared one clock cycle after being set.
+\bigskip
+\begin{itemize} [•]
+	\item{\noindent\textbf{DONE [clear-on-write]: Indicates the end of a computation}}
+\end{itemize}
+Is asserted after the current computation is finished and all results have been written to their
+locations in main memory. Its behaviour is the same as the \textbf{INTR} signal from
+\hyperref[sec:ctrl_regs_2]{INTR\_STATUS}. This bit can be cleared by writing \texttt{1} to it.
+
+% ***************************************************** 0x8
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Interrupt Enable Register}} \label{sec:ctrl_regs_1}
+\renewcommand{\contentsname}{Interrupt Enable Register}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:ctrl_regs_1}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & INTR\_EN \\
+		\textbf{Offset:} & 0x8 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{IEN} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{IEN: Interrupt Enable}}
+\end{itemize}
+When set to \texttt{1}, enables generating an interrupt when a full computation is complete.
+
+% ***************************************************** 0xC
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Interrupt Status Register}} \label{sec:ctrl_regs_2}
+\renewcommand{\contentsname}{Interrupt Status Register}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:ctrl_regs_2}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & INTR\_STATUS \\
+		\textbf{Offset:} & 0xC \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{INTR} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{INTR [clear-on-write]: Interrupt Status}}
+\end{itemize}
+Indicates the state of the completion interrupt. This state is not affected by the interrupt enable
+signals, it is the internal completion flag that generates the interrupt (when enabled). Its
+behaviour is the same as the \textbf{DONE} signal from \hyperref[sec:ctrl_regs_0]{MAIN\_CTRL}. This
+bit can be cleared by writing \texttt{1} to it.
+
+% ***************************************************** 0x10
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 0}} \label{sec:conv_til_0}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 0}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_0}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[0] \\
+		\textbf{Offset:} & 0x10 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{DTIL\_YLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{DTIL\_YLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{DTIL\_XLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{DTIL\_XLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{DTIL\_XLIM: Tiling X-axis repetitions counter limit}}
+\end{itemize}
+Limit value of the x-axis counter that manages the tiling repetitions. It can be determined as
+follows:
+\begin{equation}
+    \texttt{DTIL\_XLIM} = \frac{T_{W_{out}}}{W_{out}} - 1
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{DTIL\_YLIM: Tiling Y-axis repetitions counter limit}}
+\end{itemize}
+Limit value of the y-axis counter that manages the tiling repetitions. It can be determined as
+follows:
+\begin{equation}
+    \texttt{DTIL\_YLIM} = \frac{T_{H_{out}}}{H_{out}} - 1
+\end{equation}
+
+% ***************************************************** 0x14
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 1}} \label{sec:conv_til_1}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 1}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_1}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[1] \\
+		\textbf{Offset:} & 0x14 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{DTIL\_KLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{DTIL\_KLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{DTIL\_CLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{DTIL\_CLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{DTIL\_CLIM: Tiling input channel-axis repetitions counter limit}}
+\end{itemize}
+Limit value of the input channel-axis counter that manages the tiling repetitions. It can be
+determined as follows:
+\begin{equation}
+    \texttt{DTIL\_CLIM} = \frac{T_{C_{in}}}{C_{in}} - 1
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{DTIL\_KLIM: Tiling output channel-axis repetitions counter limit}}
+\end{itemize}
+Limit value of the output channel-axis counter that manages the tiling repetitions. It can be
+determined as follows:
+\begin{equation}
+    \texttt{DTIL\_KLIM} = \frac{T_{C_{out}}}{C_{out}} - 1
+\end{equation}
+
+% ***************************************************** 0x18
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 2}} \label{sec:conv_til_2}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 2}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_2}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[2] \\
+		\textbf{Offset:} & 0x18 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_PS\_XSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_PS\_XSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_PS\_XSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_PS\_XSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{ITIL\_PS\_XSTEP: Intra-Tile X-axis address counter step (PSums)}}
+\end{itemize}
+Step value of the x-axis counter used to generate the intra-tile PSum addresses. It can be
+determined as follows:
+\begin{equation}
+    \texttt{ITIL\_PS\_XSTEP} = W_{out}
+\end{equation}
+
+% ***************************************************** 0x1C
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 3}} \label{sec:conv_til_3}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 3}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_3}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[3] \\
+		\textbf{Offset:} & 0x1C \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_PS\_YSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_PS\_YSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_PS\_YSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_PS\_YSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{ITIL\_PS\_YSTEP: Intra-Tile Y-axis address counter step (PSums)}}
+\end{itemize}
+Step value of the y-axis counter used to generate the intra-tile PSum addresses. It can be
+determined as follows:
+\begin{equation}
+    \texttt{ITIL\_PS\_YSTEP} = H_{out} \cdot T_{W_{out}}
+\end{equation}
+
+% ***************************************************** 0x20
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 4}} \label{sec:conv_til_4}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 4}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_4}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[4] \\
+		\textbf{Offset:} & 0x20 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_PS\_KSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_PS\_KSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_PS\_KSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_PS\_KSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{ITIL\_PS\_KSTEP: Intra-Tile output channel-axis address counter step (PSums)}}
+\end{itemize}
+Step value of the output channel-axis counter used to generate the intra-tile PSum addresses. It can
+be determined as follows:
+\begin{equation}
+    \texttt{ITIL\_PS\_KSTEP} = C_{out} \cdot T_{H_{out}} \cdot T_{W_{out}}
+\end{equation}
+
+% ***************************************************** 0x24
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 5}} \label{sec:conv_til_5}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 5}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_5}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[5] \\
+		\textbf{Offset:} & 0x24 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_IM\_XSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_IM\_XSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_IM\_XSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_IM\_XSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{ITIL\_IM\_XSTEP: Intra-Tile X-axis address counter step (IFmaps)}}
+\end{itemize}
+Step value of the x-axis counter used to generate the intra-tile IFmap addresses. It can be
+determined as follows:
+\begin{equation}
+    \texttt{ITIL\_IM\_XSTEP} = s \cdot W_{out}
+\end{equation}
+
+% ***************************************************** 0x28
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 6}} \label{sec:conv_til_6}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 6}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_6}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[6] \\
+		\textbf{Offset:} & 0x28 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_IM\_YSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_IM\_YSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_IM\_YSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_IM\_YSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{ITIL\_IM\_YSTEP: Intra-Tile Y-axis address counter step (IFmaps)}}
+\end{itemize}
+Step value of the y-axis counter used to generate the intra-tile IFmap addresses. It can be
+determined as follows:
+\begin{equation}
+    \texttt{ITIL\_IM\_YSTEP} = s \cdot H_{out} \cdot T_{W_{in}}
+\end{equation}
+
+% ***************************************************** 0x2C
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 7}} \label{sec:conv_til_7}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 7}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_7}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[7] \\
+		\textbf{Offset:} & 0x2C \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_IM\_CSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_IM\_CSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_IM\_CSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_IM\_CSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{ITIL\_IM\_CSTEP: Intra-Tile input channel-axis address counter step (IFmaps)}}
+\end{itemize}
+Step value of the input channel-axis counter used to generate the intra-tile IFmap addresses. It can
+be determined as follows:
+\begin{equation}
+    \texttt{ITIL\_IM\_CSTEP} = C_{in} \cdot T_{H_{in}} \cdot T_{W_{in}}
+\end{equation}
+
+% ***************************************************** 0x30
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 8}} \label{sec:conv_til_8}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 8}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_8}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[8] \\
+		\textbf{Offset:} & 0x30 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_W\_KSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_W\_KSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_W\_KSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_W\_KSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{ITIL\_W\_KSTEP: Intra-Tile output channel-axis address counter step (Weights)}}
+\end{itemize}
+Step value of the output channel-axis counter used to generate the intra-tile Weight addresses. It
+can be determined as follows:
+
+\underline{If \hyperref[sec:conv_til_21]{WXfer\_op} $== 0$}:
+\begin{equation}
+    \texttt{ITIL\_W\_KSTEP} = C_{out}
+\end{equation}
+\underline{If \hyperref[sec:conv_til_21]{WXfer\_op} $== 1$}:
+\begin{equation}
+    \texttt{ITIL\_W\_KSTEP} = T_{C_{in}} \cdot C_{out} \cdot K_{h} \cdot K_{w}
+\end{equation}
+
+% ***************************************************** 0x34
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 9}} \label{sec:conv_til_9}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 9}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_9}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[9] \\
+		\textbf{Offset:} & 0x34 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_W\_CSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_W\_CSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_W\_CSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_W\_CSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{ITIL\_W\_CSTEP: Intra-Tile input channel-axis address counter step (Weights)}}
+\end{itemize}
+Step value of the input channel-axis counter used to generate the intra-tile Weight addresses. It
+can be determined as follows:
+
+\underline{If \hyperref[sec:conv_til_21]{WXfer\_op} $== 0$}:
+\begin{equation}
+    \texttt{ITIL\_W\_CSTEP} = C_{in} \cdot T_{C_{out}} \cdot K_{h} \cdot K_{w}
+\end{equation}
+\underline{If \hyperref[sec:conv_til_21]{WXfer\_op} $== 1$}:
+\begin{equation}
+    \texttt{ITIL\_W\_CSTEP} = C_{in} \cdot C_{out} \cdot K_{h} \cdot K_{w}
+\end{equation}
+
+% ***************************************************** 0x38
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 10}} \label{sec:conv_til_10}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 10}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_10}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[10] \\
+		\textbf{Offset:} & 0x38 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_IM\_YLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_IM\_YLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_IM\_YLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_IM\_YLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{ITIL\_IM\_YLIM: Intra-Tile Y-axis repetitions counter limit (IFmaps)}}
+\end{itemize}
+Limit value of the y-axis counter used to generate the inter-tile IFmap DMA transactions. It can be
+determined as follows:
+\begin{equation}
+    \texttt{ITIL\_IM\_YLIM} = H_{in} - 1
+\end{equation}
+If the width of the tensor tiles coincides with the width of the full tensor ($W_{in} =
+T_{W_{in}}$), all the rows of a tile can be transferred with a single DMA operation to optimize the
+memory bandwidth utilization. To do so, set: \texttt{ITIL\_IM\_YLIM = 0} and modify the value of
+\hyperref[sec:conv_til_17]{IM\_TILE\_ETT} accordingly.
+
+% ***************************************************** 0x3C
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 11}} \label{sec:conv_til_11}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 11}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_11}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[11] \\
+		\textbf{Offset:} & 0x3C \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_IM\_CLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_IM\_CLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_IM\_CLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ITIL\_IM\_CLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{ITIL\_IM\_CLIM: Intra-Tile input channel-axis repetitions counter limit (IFmaps)}}
+\end{itemize}
+Limit value of the input channel-axis counter used to generate the inter-tile IFmap DMA
+transactions. It can be determined as follows:
+\begin{equation}
+    \texttt{ITIL\_IM\_CLIM} = C_{in} - 1
+\end{equation}
+If the width and height of the tensor tiles coincides with the width and height of the full tensor
+($W_{in} = T_{W_{in}}$ and $H_{in} = T_{H_{in}}$), an entire tile can be transferred with a single
+DMA operation to optimize the memory bandwidth utilization. To do so, set: \texttt{ITIL\_IM\_CLIM =
+0} and modify the value of \hyperref[sec:conv_til_17]{IM\_TILE\_ETT} accordingly.
+
+% ***************************************************** 0x40
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 12}} \label{sec:conv_til_12}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 12}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_12}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[12] \\
+		\textbf{Offset:} & 0x40 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ETIL\_PS\_YSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ETIL\_PS\_YSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ETIL\_PS\_YSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ETIL\_PS\_YSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{ETIL\_PS\_YSTEP: Inter-Tile Y-axis address counter step (PSums)}}
+\end{itemize}
+Step value of the y-axis counter used to generate the inter-tile PSum addresses. It can be
+determined as follows:
+\begin{equation}
+    \texttt{ETIL\_PS\_YSTEP} = T_{W_{out}}
+\end{equation}
+
+% ***************************************************** 0x44
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 13}} \label{sec:conv_til_13}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 13}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_13}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[13] \\
+		\textbf{Offset:} & 0x44 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ETIL\_PS\_KSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ETIL\_PS\_KSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ETIL\_PS\_KSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ETIL\_PS\_KSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{ETIL\_PS\_KSTEP: Inter-Tile output channel-axis address counter step (PSums)}}
+\end{itemize}
+Step value of the output channel-axis counter used to generate the inter-tile PSum addresses. It can
+be determined as follows:
+\begin{equation}
+    \texttt{ETIL\_PS\_KSTEP} = T_{H_{out}} \cdot T_{W_{out}}
+\end{equation}
+
+% ***************************************************** 0x48
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 14}} \label{sec:conv_til_14}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 14}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_14}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[14] \\
+		\textbf{Offset:} & 0x48 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ETIL\_IM\_YSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ETIL\_IM\_YSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ETIL\_IM\_YSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ETIL\_IM\_YSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{ETIL\_IM\_YSTEP: Inter-Tile Y-axis address counter step (IFmaps)}}
+\end{itemize}
+Step value of the y-axis counter used to generate the inter-tile IFmap addresses. It can be
+determined as follows:
+\begin{equation}
+    \texttt{ETIL\_IM\_YSTEP} = T_{W_{in}}
+\end{equation}
+
+% ***************************************************** 0x4C
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 15}} \label{sec:conv_til_15}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 15}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_15}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[15] \\
+		\textbf{Offset:} & 0x4C \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ETIL\_IM\_CSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ETIL\_IM\_CSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ETIL\_IM\_CSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ETIL\_IM\_CSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{ETIL\_IM\_CSTEP: Inter-Tile input channel-axis address counter step (IFmaps)}}
+\end{itemize}
+Step value of the input channel-axis counter used to generate the inter-tile IFmap addresses. It can
+be determined as follows:
+\begin{equation}
+    \texttt{ETIL\_IM\_CSTEP} = T_{H_{in}} \cdot T_{W_{in}}
+\end{equation}
+
+% ***************************************************** 0x50
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 16}} \label{sec:conv_til_16}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 16}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_16}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[16] \\
+		\textbf{Offset:} & 0x50 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ETIL\_W\_WSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ETIL\_W\_WSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ETIL\_W\_WSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ETIL\_W\_WSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{ETIL\_W\_WSTEP: Inter-Tile weight address counter step (Weights)}}
+\end{itemize}
+Step value of the weights counter used to generate the inter-tile Weight addresses. It can be
+determined as follows:
+
+\underline{If \hyperref[sec:conv_til_21]{WXfer\_op} $== 0$}:
+\begin{equation}
+    \texttt{ETIL\_W\_WSTEP} = T_{C_{out}}
+\end{equation}
+\underline{If \hyperref[sec:conv_til_21]{WXfer\_op} $== 1$}:
+\begin{equation}
+    \texttt{ETIL\_W\_WSTEP} = C_{out}
+\end{equation}
+
+% ***************************************************** 0x54
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 17}} \label{sec:conv_til_17}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 17}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_17}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[17] \\
+		\textbf{Offset:} & 0x54 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{IM\_TILE\_ETT} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{IM\_TILE\_ETT} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{IM\_TILE\_ETT} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{IM\_TILE\_ETT} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{IM\_TILE\_ETT: Elements to transfer for each IFmaps tile}}
+\end{itemize}
+Number of input elements to transfer on each tiling DMA operation. In order to optimize memory
+bandwidth utilization, we distinguish 3 different cases:
+
+\underline{If $W_{in} == T_{W_{in}}$ and $H_{in} == T_{H_{in}}$}:
+\begin{equation}
+    \texttt{IM\_TILE\_ETT} = C_{in} \cdot T_{H_{in}} \cdot T_{W_{in}}
+\end{equation}
+\underline{If $W_{in} == T_{W_{in}}$}:
+\begin{equation}
+    \texttt{IM\_TILE\_ETT} = H_{in} \cdot T_{W_{in}}
+\end{equation}
+\underline{Otherwise}:
+\begin{equation}
+    \texttt{IM\_TILE\_ETT} = W_{in}
+\end{equation}
+
+% ***************************************************** 0x58
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 18}} \label{sec:conv_til_18}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 18}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_18}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[18] \\
+		\textbf{Offset:} & 0x58 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{IFMAP\_START\_ADDR} & \multicolumn{1}{M{16mm}}{\phantom{1}
+            \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{IFMAP\_START\_ADDR} & \multicolumn{1}{M{16mm}}{\phantom{1}
+            \newline \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{IFMAP\_START\_ADDR} & \multicolumn{1}{M{16mm}}{\phantom{1}
+            \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{IFMAP\_START\_ADDR} & \multicolumn{1}{M{16mm}}{\phantom{1}
+            \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{IFMAP\_START\_ADDR: Start address of the IFmaps Tensor region in main memory}}
+\end{itemize}
+Physical address of the start location of the full IFmaps tensor in main memory.
+
+% ***************************************************** 0x5C
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 19}} \label{sec:conv_til_19}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 19}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_19}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[19] \\
+		\textbf{Offset:} & 0x5C \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{WEIGHT\_START\_ADDR} & \multicolumn{1}{M{16mm}}{\phantom{1}
+            \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{WEIGHT\_START\_ADDR} & \multicolumn{1}{M{16mm}}{\phantom{1}
+            \newline \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{WEIGHT\_START\_ADDR} & \multicolumn{1}{M{16mm}}{\phantom{1}
+            \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{WEIGHT\_START\_ADDR} & \multicolumn{1}{M{16mm}}{\phantom{1}
+            \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{WEIGHT\_START\_ADDR: Start address of the Weights Tensor region in main memory}}
+\end{itemize}
+Physical address of the start location of the full Weights tensor in main memory.
+
+% ***************************************************** 0x60
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 20}} \label{sec:conv_til_20}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 20}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_20}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[20] \\
+		\textbf{Offset:} & 0x60 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{PSUM\_START\_ADDR} & \multicolumn{1}{M{16mm}}{\phantom{1}
+            \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{PSUM\_START\_ADDR} & \multicolumn{1}{M{16mm}}{\phantom{1}
+            \newline \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{PSUM\_START\_ADDR} & \multicolumn{1}{M{16mm}}{\phantom{1}
+            \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{PSUM\_START\_ADDR} & \multicolumn{1}{M{16mm}}{\phantom{1}
+            \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{PSUM\_START\_ADDR: Start address of the Partial Sums Tensor region in main mem.}}
+\end{itemize}
+Physical address of the start location of the full Partial Sums tensor in main memory.
+
+% ***************************************************** 0x64
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Convolution Tiling Config Register 21}} \label{sec:conv_til_21}
+\renewcommand{\contentsname}{Convolution Tiling Config Register 21}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:conv_til_21}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & CONV\_TILING[21] \\
+		\textbf{Offset:} & 0x64 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{WXFER\_ OP} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{CK\_EQ} & \multicolumn{1}{|M{16mm}|}{CH\_EQ} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{CW\_EQ} & \multicolumn{5}{|c}{Reserved (set to 0)} &
+            \multicolumn{2}{|c|}{LOOP\_ORDER} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{LOOP\_ORDER: Order in which the high-level tiling is performed}}
+\end{itemize}
+Signal that determines in which order the tensor tiling will be performed. This order determines the
+stationarity of the content of the accelerator local memories, so it should be carefully chosen when
+optimizing memory transactions and bandwidth. Possible values are:
+{
+\renewcommand{\labelenumi}{\theenumi:}
+\begin{enumerate}
+    \setcounter{enumi}{-1}
+    \item tiling in the order [x,y,c,k]. The x-axis changes the most frequently, so the
+        \textbf{weights} are stationary in the local memory.
+    \item tiling in the order [c,k,x,y]. The input channel-axis changes the most frequently, so the
+        \textbf{partial sums} are stationary in the local memory.
+    \item tiling in the order [k,c,x,y]. The output channel-axis changes the most frequently, so
+        the \textbf{inputs} are stationary in the local memory.
+\end{enumerate}
+}
+\bigskip
+\begin{itemize} [•]
+    \item{\textbf{CW\_EQ: Tensor width optimization flag}}
+\end{itemize}
+Set to \texttt{1} when $W_{out} = T_{W_{out}}$ to optimize the DMA transfers.
+\bigskip
+\begin{itemize} [•]
+    \item{\textbf{CH\_EQ: Tensor height optimization flag}}
+\end{itemize}
+Set to \texttt{1} when $H_{out} = T_{H_{out}}$ to optimize the DMA transfers.
+\bigskip
+\begin{itemize} [•]
+    \item{\textbf{CK\_EQ: Tensor channels optimization flag}}
+\end{itemize}
+Set to \texttt{1} when $C_{out} = T_{C_{out}}$ to optimize the DMA transfers.
+\bigskip
+\begin{itemize} [•]
+    \item{\textbf{WXFER\_OP: Weight Tensor transfers optimization flag}}
+\end{itemize}
+Set to \texttt{1} to optimize the Weight Tensor transfers. If enabled, the way the Weight Tensor is
+flattened must be changed, see \hyperref[sec:tensor_storage]{Appendix~\ref*{sec:tensor_storage}}
+for more details.
+
+% ***************************************************** 0x68 - 0xB4
+\newpage
+\tocless\subsubsection{\hyperref[sec:ctrl_regs]{Accelerator Config Registers}} \label{sec:accel_regs}
+\renewcommand{\contentsname}{Accelerator Config Registers}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:accel_regs}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+        \textbf{Name:} & ACCEL\_CONFIG[0..19] \\
+		\textbf{Offset:} & 0x68 - 0xB4 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & N/A
+	\end{tabular}
+\end{table}
+
+The Accelerator Config register region is configured in the same way as the configuration registers
+of the \hyperref[sec:sauria_regs]{SAURIA Accelerator Register Map}. Please refer to the latter for
+details about the signals and their configuration. The Controller module is in charge of
+transferring the values from its internal configuration registers to the accelerator registers at
+the correct time. The register correspondence is as follows:\\
+
+\rowcolors{2}{white}{}
+\begin{table}[H]
+	\label{tab:accel_register_summary}
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{|M{40.5mm}|M{40.5mm}|}
+			\hline
+            \textbf{Controller Register} & \textbf{Accelerator Register} \\ \hline
+            \hyperref[sec:ctrl_regs]{ACCEL\_CONFIG[0]} &
+            \hyperref[sec:sauria_regs_7]{ACC\_CTRL\_CFG[0]} \\ \hline
+            \hyperref[sec:ctrl_regs]{ACCEL\_CONFIG[1]} &
+            \hyperref[sec:sauria_regs_8]{ACC\_CTRL\_CFG[1]} \\ \hline
+            \hyperref[sec:ctrl_regs]{ACCEL\_CONFIG[2]} &
+            \hyperref[sec:sauria_regs_9]{ACC\_IFEEDER\_CFG[0]} \\ \hline
+            \hyperref[sec:ctrl_regs]{ACCEL\_CONFIG[3]} &
+            \hyperref[sec:sauria_regs_10]{ACC\_IFEEDER\_CFG[1]} \\ \hline
+            \hyperref[sec:ctrl_regs]{ACCEL\_CONFIG[4]} &
+            \hyperref[sec:sauria_regs_11]{ACC\_IFEEDER\_CFG[2]} \\ \hline
+            \hyperref[sec:ctrl_regs]{ACCEL\_CONFIG[5]} &
+            \hyperref[sec:sauria_regs_12]{ACC\_IFEEDER\_CFG[3]} \\ \hline
+            \hyperref[sec:ctrl_regs]{ACCEL\_CONFIG[6]} &
+            \hyperref[sec:sauria_regs_13]{ACC\_IFEEDER\_CFG[4]} \\ \hline
+            \hyperref[sec:ctrl_regs]{ACCEL\_CONFIG[7]} &
+            \hyperref[sec:sauria_regs_14]{ACC\_IFEEDER\_CFG[5]} \\ \hline
+            \hyperref[sec:ctrl_regs]{ACCEL\_CONFIG[8]} &
+            \hyperref[sec:sauria_regs_15]{ACC\_IFEEDER\_CFG[6]} \\ \hline
+            \hyperref[sec:ctrl_regs]{ACCEL\_CONFIG[9]} &
+            \hyperref[sec:sauria_regs_16]{ACC\_IFEEDER\_CFG[7]} \\ \hline
+            \hyperref[sec:ctrl_regs]{ACCEL\_CONFIG[10]} &
+            \hyperref[sec:sauria_regs_17]{ACC\_IFEEDER\_CFG[8]} \\ \hline
+            \hyperref[sec:ctrl_regs]{ACCEL\_CONFIG[11]} &
+            \hyperref[sec:sauria_regs_18]{ACC\_WFETCH\_CFG[0]} \\ \hline
+            \hyperref[sec:ctrl_regs]{ACCEL\_CONFIG[12]} &
+            \hyperref[sec:sauria_regs_19]{ACC\_WFETCH\_CFG[1]} \\ \hline
+            \hyperref[sec:ctrl_regs]{ACCEL\_CONFIG[13]} &
+            \hyperref[sec:sauria_regs_20]{ACC\_WFETCH\_CFG[2]} \\ \hline
+            \hyperref[sec:ctrl_regs]{ACCEL\_CONFIG[14]} &
+            \hyperref[sec:sauria_regs_21]{ACC\_WFETCH\_CFG[3]} \\ \hline
+            \hyperref[sec:ctrl_regs]{ACCEL\_CONFIG[15]} &
+            \hyperref[sec:sauria_regs_22]{ACC\_PSM\_CFG[0]} \\ \hline
+            \hyperref[sec:ctrl_regs]{ACCEL\_CONFIG[16]} &
+            \hyperref[sec:sauria_regs_23]{ACC\_PSM\_CFG[1]} \\ \hline
+            \hyperref[sec:ctrl_regs]{ACCEL\_CONFIG[17]} &
+            \hyperref[sec:sauria_regs_24]{ACC\_PSM\_CFG[2]} \\ \hline
+            \hyperref[sec:ctrl_regs]{ACCEL\_CONFIG[18]} &
+            \hyperref[sec:sauria_regs_25]{ACC\_PSM\_CFG[3]} \\ \hline
+            \hyperref[sec:ctrl_regs]{ACCEL\_CONFIG[19]} &
+            \hyperref[sec:sauria_regs_26]{ACC\_PSM\_CFG[4]} \\ \hline
+		\end{tabular}
+        \caption{\makebox[\linewidth][l]{Correspondence between registers}}
+	\end{adjustwidth}
+\end{table}
+\rowcolors{2}{white}{white}
+
+
+% -------------------------------------------------------------------------
+\newpage
+
+\tocless\subsection{\hyperref[sec:Memories]{SAURIA Accelerator Register Mapping} \label{sec:sauria_regs}}
+\renewcommand{\contentsname}{SAURIA Accelerator Register Mapping}
+\addcontentsline{toc}{subsection}{\protect\numberline{\thesubsection}\contentsname}
+
+\begin{table}[H]
+    \begin{tabular}{lll}
+        \textbf{Region Offset:} & & 0x4500\_0000 \\
+        \textbf{Region Mask:}   & & 0xFF00\_0000 \\
+    \end{tabular}
+\end{table}
+
+\vspace{3mm}
+
+\rowcolors{2}{white}{}
+\begin{table}[H]
+	\label{tab:sauria_register_summary}
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{|M{15mm}|m{43mm}|M{40.5mm}|M{20mm}|M{22mm}|}
+			\hline
+			\textbf{Offset} & \textbf{Register} & \textbf{Name} & \textbf{Access} & \textbf{Reset} \\ \hline
+            0x0 & \hyperref[sec:sauria_regs_0]{Main Control} &
+            \hyperref[sec:sauria_regs_0]{MAIN\_CTRL} & Read-write & 0x0000\_0000 \\ \hline
+            0x4 & \hyperref[sec:sauria_regs_1]{Global Interrupt Enable} &
+            \hyperref[sec:sauria_regs_1]{GLOBAL\_INTR\_EN} & Read-write & 0x0000\_0000  \\ \hline
+            0x8 & \hyperref[sec:sauria_regs_2]{IP Interrupt Enables} &
+            \hyperref[sec:sauria_regs_2]{IP\_INTR\_EN} & Read-write & 0x0000\_0000 \\ \hline
+            0xC & \hyperref[sec:sauria_regs_3]{IP Interrupt Status} &
+            \hyperref[sec:sauria_regs_3]{IP\_INTR\_STATUS} & Read-write & 0x0000\_0000 \\ \hline
+            0x10 & \hyperref[sec:sauria_regs_4]{Debug Status Flags} &
+            \hyperref[sec:sauria_regs_4]{DEBUG\_STATUS} & Read-only & 0x0000\_0000 \\ \hline
+            0x14 & \hyperref[sec:sauria_regs_5]{Computation Cycle Counter} &
+            \hyperref[sec:sauria_regs_5]{COMP\_CYCLE\_CNT}& Read-only & 0x0000\_0000 \\ \hline
+            0x18 & \hyperref[sec:sauria_regs_6]{Stall Cycle Counter} &
+            \hyperref[sec:sauria_regs_6]{STALL\_CYCLE\_CNT} & Read-only & 0x0000\_0000 \\ \hline
+            0x200 & \hyperref[sec:sauria_regs_7]{Controller Config 0} &
+            \hyperref[sec:sauria_regs_7]{ACC\_CTRL\_CFG[0]} & Read-write & 0x0000\_0000 \\ \hline
+            0x204 & \hyperref[sec:sauria_regs_8]{Controller Config 1} &
+            \hyperref[sec:sauria_regs_8]{ACC\_CTRL\_CFG[1]} & Read-write & 0x0000\_0000 \\ \hline
+            0x400 & \hyperref[sec:sauria_regs_9]{IFmap Feeder Config 0} &
+            \hyperref[sec:sauria_regs_9]{ACC\_IFEEDER\_CFG[0]} & Read-write & 0x0000\_0000 \\ \hline
+            0x404 & \hyperref[sec:sauria_regs_10]{IFmap Feeder Config 1} &
+            \hyperref[sec:sauria_regs_10]{ACC\_IFEEDER\_CFG[1]} & Read-write & 0x0000\_0000 \\ \hline
+            0x408 & \hyperref[sec:sauria_regs_11]{IFmap Feeder Config 2} &
+            \hyperref[sec:sauria_regs_11]{ACC\_IFEEDER\_CFG[2]} & Read-write & 0x0000\_0000 \\ \hline
+            0x40C & \hyperref[sec:sauria_regs_12]{IFmap Feeder Config 3} &
+            \hyperref[sec:sauria_regs_12]{ACC\_IFEEDER\_CFG[3]} & Read-write & 0x0000\_0000 \\ \hline
+            0x410 & \hyperref[sec:sauria_regs_13]{IFmap Feeder Config 4} &
+            \hyperref[sec:sauria_regs_13]{ACC\_IFEEDER\_CFG[4]} & Read-write & 0x0000\_0000 \\ \hline
+            0x414 & \hyperref[sec:sauria_regs_14]{IFmap Feeder Config 5} &
+            \hyperref[sec:sauria_regs_14]{ACC\_IFEEDER\_CFG[5]} & Read-write & 0x0000\_0000 \\ \hline
+            0x418 & \hyperref[sec:sauria_regs_15]{IFmap Feeder Config 6} &
+            \hyperref[sec:sauria_regs_15]{ACC\_IFEEDER\_CFG[6]} & Read-write & 0x0000\_0000 \\ \hline
+            0x41C & \hyperref[sec:sauria_regs_16]{IFmap Feeder Config 7} &
+            \hyperref[sec:sauria_regs_16]{ACC\_IFEEDER\_CFG[7]} & Read-write & 0x0000\_0000 \\ \hline
+            0x420 & \hyperref[sec:sauria_regs_17]{IFmap Feeder Config 8} &
+            \hyperref[sec:sauria_regs_17]{ACC\_IFEEDER\_CFG[8]} & Read-write & 0x0000\_0000 \\ \hline
+            0x600 & \hyperref[sec:sauria_regs_18]{Weight Fetcher Config 0} &
+            \hyperref[sec:sauria_regs_18]{ACC\_WFETCH\_CFG[0]} & Read-write & 0x0000\_0000 \\ \hline
+            0x604 & \hyperref[sec:sauria_regs_19]{Weight Fetcher Config 1} &
+            \hyperref[sec:sauria_regs_19]{ACC\_WFETCH\_CFG[1]} & Read-write & 0x0000\_0000 \\ \hline
+            0x608 & \hyperref[sec:sauria_regs_20]{Weight Fetcher Config 2} &
+            \hyperref[sec:sauria_regs_20]{ACC\_WFETCH\_CFG[2]} & Read-write & 0x0000\_0000 \\ \hline
+            0x60C & \hyperref[sec:sauria_regs_21]{Weight Fetcher Config 3} &
+            \hyperref[sec:sauria_regs_21]{ACC\_WFETCH\_CFG[3]} & Read-write & 0x0000\_0000 \\ \hline
+            0x800 & \hyperref[sec:sauria_regs_22]{PSM Config 0} &
+            \hyperref[sec:sauria_regs_22]{ACC\_PSM\_CFG[0]} & Read-write & 0x0000\_0000 \\ \hline
+            0x804 & \hyperref[sec:sauria_regs_23]{PSM Config 1} &
+            \hyperref[sec:sauria_regs_23]{ACC\_PSM\_CFG[1]} & Read-write & 0x0000\_0000 \\ \hline
+            0x808 & \hyperref[sec:sauria_regs_24]{PSM Config 2} &
+            \hyperref[sec:sauria_regs_24]{ACC\_PSM\_CFG[2]} & Read-write & 0x0000\_0000 \\ \hline
+            0x80C & \hyperref[sec:sauria_regs_25]{PSM Config 3} &
+            \hyperref[sec:sauria_regs_25]{ACC\_PSM\_CFG[3]} & Read-write & 0x0000\_0000 \\ \hline
+            0x810 & \hyperref[sec:sauria_regs_26]{PSM Config 4} &
+            \hyperref[sec:sauria_regs_26]{ACC\_PSM\_CFG[4]} & Read-write & 0x0000\_0000 \\ \hline
+            0x10000 & \hyperref[sec:ifm_memory]{IFMaps Memory} &
+            \hyperref[sec:ifm_memory]{IFMAPS\_MEM} & Read-write & N/A \\ \hline
+            0x20000 & \hyperref[sec:wei_memory]{Weights Memory} &
+            \hyperref[sec:wei_memory]{WEIGHTS\_MEM} & Read-write & N/A \\ \hline
+            0x30000 & \hyperref[sec:psm_memory]{PSums Memory} &
+            \hyperref[sec:psm_memory]{PSUMS\_MEM} & Read-write & N/A \\ \hline
+		\end{tabular}
+		\caption{\raggedright{SAURIA Core Register Mapping}}
+	\end{adjustwidth}
+\end{table}
+\rowcolors{2}{white}{white}
+
+% ***************************************************** 0x0
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{Main Control Register}} \label{sec:sauria_regs_0}
+\renewcommand{\contentsname}{Main Control Register}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_0}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & MAIN\_CTRL \\
+		\textbf{Offset:} & 0x0 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{SOFT\_ RST} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{KEEP\_C} & \multicolumn{1}{|M{16mm}}{KEEP\_B} &
+            \multicolumn{1}{|M{16mm}}{KEEP\_A} & \multicolumn{1}{|M{16mm}|}{MEM\_ SWITCH} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{READY} & \multicolumn{1}{|M{16mm}}{IDLE} &
+            \multicolumn{1}{|M{16mm}}{DONE} & \multicolumn{1}{|M{16mm}|}{START} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{START [self-cleared]: Starts a computation}}
+\end{itemize}
+When set to \texttt{1}, a new accelerator computation will start if currently idle. When this happens,
+the state of each double-buffered SRAM will switch, unless the associated
+\hyperref[sec:sauria_regs_0]{KEEP\_x} signal is high. This bit is automatically cleared one clock
+cycle after being set.
+\bigskip
+\begin{itemize} [•]
+	\item{\noindent\textbf{DONE [clear-on-write]: Indicates the end of a computation}}
+\end{itemize}
+Is asserted after the accelerator has finished the current computation. Its behaviour is the same as
+the \textbf{DONE\_INTR} signal from \hyperref[sec:sauria_regs_3]{IP\_INTR\_STATUS}. This bit can be
+cleared by writing \texttt{1} to it.
+\bigskip
+\begin{itemize} [•]
+	\item{\noindent\textbf{IDLE [read-only]: The accelerator is in idle state}}
+\end{itemize}
+0 = The accelerator is busy. \\
+1 = The accelerator is idle.
+\bigskip
+\begin{itemize} [•]
+	\item{\noindent\textbf{READY [read-only]: The accelerator is ready for a new computation}}
+\end{itemize}
+0 = The accelerator is not ready. \\
+1 = The accelerator is ready.
+\bigskip
+\begin{itemize} [•]
+	\item{\noindent\textbf{MEM\_SWITCH [self-cleared]: Force a double-buffering memory switch}}
+\end{itemize}
+When set to \texttt{1}, the state of the double-buffered SRAM memories will change: the private
+memories only accessible by the accelerator will be externally accessible, and vice-versa. This
+bit is automatically cleared one clock cycle after being set.
+\bigskip
+\begin{itemize} [•]
+	\item{\noindent\textbf{KEEP\_A: IFmap SRAM double-buffering is kept on start}}
+\end{itemize}
+When set to \texttt{1}, the double-buffering state of the IFmap SRAM (SRAM\_A) will not switch when
+the accelerator starts a new computation. This does not affect the behaviour of
+\hyperref[sec:sauria_regs_0]{MEM\_SWITCH}.
+\newpage
+\begin{itemize} [•]
+	\item{\noindent\textbf{KEEP\_B: Weights SRAM double-buffering is kept on start}}
+\end{itemize}
+When set to \texttt{1}, the double-buffering state of the Weights SRAM (SRAM\_B) will not switch
+when the accelerator starts a new computation. This does not affect the behaviour of
+\hyperref[sec:sauria_regs_0]{MEM\_SWITCH}.
+\bigskip
+\begin{itemize} [•]
+	\item{\noindent\textbf{KEEP\_C: Partial-Sums SRAM double-buffering is kept on start}}
+\end{itemize}
+When set to \texttt{1}, the double-buffering state of the Partial-Sums SRAM (SRAM\_C) will not
+switch when the accelerator starts a new computation. This does not affect the behaviour of
+\hyperref[sec:sauria_regs_0]{MEM\_SWITCH}.
+\bigskip
+\begin{itemize} [•]
+    \item{\noindent\textbf{SOFT\_RST [self-cleared]: Soft Reset Trigger}}
+\end{itemize}
+When set to \texttt{1}, flushes the systolic array and resets all internal FSMs and counters. This
+allows the system to recover from errors and return to a clean state without requiring a full
+hardware reset. This bit is automatically cleared one clock cycle after being set.
+
+% ***************************************************** 0x4
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{Global Interrupt Enable Register}} \label{sec:sauria_regs_1}
+\renewcommand{\contentsname}{Global Interrupt Enable Register}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_1}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & GLOBAL\_INTR\_EN \\
+		\textbf{Offset:} & 0x4 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{G\_IEN} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{G\_IEN: Enables SAURIA to raise interrupts}}
+\end{itemize}
+0 = Interrupts disabled.\\
+1 = Interrupts enabled.
+
+% ***************************************************** 0x8
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{IP Interrupt Enables Register}} \label{sec:sauria_regs_2}
+\renewcommand{\contentsname}{IP Interrupt Enables Register}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_2}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & IP\_INTR\_EN \\
+		\textbf{Offset:} & 0x8 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{DONE\_ IEN} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{DONE\_IEN: Done Interrupt Enable}}
+\end{itemize}
+0 = Do nothing.\\
+1 = Generate an interrupt when a computation context is complete.
+
+% ***************************************************** 0xC
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{IP Interrupt Status Register}} \label{sec:sauria_regs_3}
+\renewcommand{\contentsname}{IP Interrupt Status Register}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_3}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & IP\_INTR\_STATUS \\
+		\textbf{Offset:} & 0xC \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{DONE\_ INTR} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{DONE\_INTR [clear-on-write]: Done Interrupt Status}}
+\end{itemize}
+0 = Computation not finished. Done interrupt not raised.\\
+1 = Computation finished. Done interrupt raised. \bigskip
+
+Not affected by the interrupt enable signals, it is the internal completion flag that generates the
+interrupt (when enabled). \bigskip
+
+Same behaviour as \textbf{DONE} from \hyperref[sec:sauria_regs_0]{MAIN\_CTRL}. \bigskip
+
+Can be cleared by writing \texttt{1} to it.
+
+% ***************************************************** 0x10
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{Debug Status Flags Register}} \label{sec:sauria_regs_4}
+\renewcommand{\contentsname}{Debug Status Flags Register}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_4}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & DEBUG\_STATUS \\
+		\textbf{Offset:} & 0x10 \\
+		\textbf{Access:} & Read-only \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{2}{|c|}{OUT\_STATUS} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{3}{|c}{OUT\_STATUS} & \multicolumn{5}{|c|}{FEED\_STATUS} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{5}{|c}{CTX\_STATUS} & \multicolumn{1}{|M{16mm}}{FEED\_ DLOCK} &
+            \multicolumn{1}{|M{16mm}}{WEI\_ DLOCK} & \multicolumn{1}{|M{16mm}|}{ACT\_ DLOCK} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{ACT\_DLOCK: IFmap Feeder Deadlock}}
+\end{itemize}
+0 = Normal operation.\\
+1 = Internal deadlock on the IFmap Feeder control system. Typically the result of a faulty
+configuration. Reset needed for recovery.
+\bigskip
+\begin{itemize} [•]
+	\item{\textbf{WEI\_DLOCK: Weight Fetcher Deadlock}}
+\end{itemize}
+0 = Normal operation.\\
+1 = Internal deadlock on the Weight Fetcher control system. Typically the result of a faulty
+configuration. Reset needed for recovery.
+\bigskip
+\begin{itemize} [•]
+	\item{\textbf{FEED\_DLOCK: Feed System Deadlock}}
+\end{itemize}
+0 = Normal operation.\\
+1 = Internal deadlock between the IFmap Feeder and the Weight Fetcher. Typically the result of a
+faulty configuration. Reset needed for recovery.
+\bigskip
+\begin{itemize} [•]
+	\item{\textbf{CTX\_STATUS: Context FSM State}}
+\end{itemize}
+Debugging signal that indicates the current state of the Context FSM.
+\bigskip
+\begin{itemize} [•]
+	\item{\textbf{FEED\_STATUS: Feeding FSM State}}
+\end{itemize}
+Debugging signal that indicates the current state of the Feeding FSM.
+\bigskip
+\begin{itemize} [•]
+	\item{\textbf{OUT\_STATUS: Partial-Sums Manager FSM State}}
+\end{itemize}
+Debugging signal that indicates the current state of the PSM FSM.
+
+% ***************************************************** 0x14
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{Computation Cycle Counter Register}} \label{sec:sauria_regs_5}
+\renewcommand{\contentsname}{Computation Cycle Counter Register}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_5}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & COMP\_CYCLE\_CNT\\
+		\textbf{Offset:} & 0x14 \\
+		\textbf{Access:} & Read-only \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{CYCLE\_CNT} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{CYCLE\_CNT} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{CYCLE\_CNT} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{CYCLE\_CNT} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{CYCLE\_CNT: Value of the cycle counter}}
+\end{itemize}
+Records the total amount of clock cycles between a \hyperref[sec:sauria_regs_0]{START} signal being
+raised by the user and the \hyperref[sec:sauria_regs_0]{DONE} signal being raised by the accelerator
+(The total amount of cycles needed for the computation).
+
+% ***************************************************** 0x18
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{Stall Cycle Counter Register}} \label{sec:sauria_regs_6}
+\renewcommand{\contentsname}{Stall Cycle Counter Register}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_6}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & STALL\_CYCLE\_CNT \\
+		\textbf{Offset:} & 0x18 \\
+		\textbf{Access:} & Read-only \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{STALL\_CNT} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{STALL\_CNT} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{STALL\_CNT} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{STALL\_CNT} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{STALL\_CNT: Value of the stall cycle counter}}
+\end{itemize}
+
+Records the total amount of cycles between a \hyperref[sec:sauria_regs_0]{START} and a
+\hyperref[sec:sauria_regs_0]{DONE} signal during which the Systolic Array pipeline was stalled for
+any reason.
+
+%***************************************************** 0x200
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{ACC Controller Config Register 0}} \label{sec:sauria_regs_7}
+\renewcommand{\contentsname}{ACC Controller Config Register 0}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_7}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & ACC\_CTRL\_CFG[0] \\
+		\textbf{Offset:} & 0x200 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{2}{|c}{WEI\_REPS[1:0]} & \multicolumn{6}{|c|}{ACT\_REPS} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{ACT\_REPS} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{ACT\_ REPS} & \multicolumn{7}{|c|}{INCNTLIM}  \\
+            \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{INCNTLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{INCNTLIM: Input Counter Limit}}
+\end{itemize}
+Limit value of the Input Counter used to differentiate between computational contexts. It represents
+the total number of reduction iterations, minus one. It can be determined as follows:
+\begin{equation}
+\texttt{INCNTLIM} = (K_w \cdot K_h \cdot C_{in}) - 1
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{ACT\_REPS: IFmap tiling repetitions}}
+\end{itemize}
+Number of repetitions done with the IFmap tensor. It can be determined as follows:
+\begin{equation}
+\texttt{ACT\_REPS} = \left \lceil \frac{C_{out}}{X_{used}} \right \rceil
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{WEI\_REPS: Weight tiling repetitions}}
+\end{itemize}
+Number of repetitions done with the Weight tensor. It can be determined as follows:
+\begin{equation}
+\texttt{WEI\_REPS} = \left \lceil H_{out} \cdot \frac{W_{out}}{Y_{used}} \right \rceil
+\end{equation}
+
+%***************************************************** 0x204
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{ACC Controller Config Register 1}} \label{sec:sauria_regs_8}
+\renewcommand{\contentsname}{ACC Controller Config Register 1}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_8}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & ACC\_CTRL\_CFG[1] \\
+		\textbf{Offset:} & 0x204 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{SRAM\_ PGATE} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{SRAM\_ SLEEP} &
+            \multicolumn{2}{|c}{THRES}  & \multicolumn{5}{|c|}{WEI\_ REPS[14:2]}  \\
+            \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{WEI\_REPS[14:2]} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{WEI\_REPS (continued): Weight tiling repetitions}}
+\end{itemize}
+Number of repetitions done with the Weight tensor. It can be determined as follows:
+\addtocounter{equation}{-1}
+\begin{equation}
+\texttt{WEI\_REPS} = \left \lceil H_{out} \cdot \frac{W_{out}}{Y_{used}} \right \rceil
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{THRES: Zero-Detection Bit-Negligence Threshold}}
+\end{itemize}
+Specifies the number of least-significant bits to mark as negligible in activation and weight
+operands, such that any value falling below the threshold is treated as zero.
+\begin{itemize}
+    \item \underline{\texttt{THRES == 0}}: Exact zero-detection is performed.
+    \item \underline{\texttt{THRES > 0}}: As the threshold increases, more values are approximated
+        to zero, trading numerical accuracy for reduced switching activity.
+\end{itemize}
+\bigskip
+\begin{itemize} [•]
+	\item{\textbf{SRAM\_SLEEP: Puts the SRAMs in Sleep mode}}
+\end{itemize}
+0 = Do nothing.\\
+1 = Put SRAMs in Sleep mode. During this mode, the accelerator cannot be used.
+\bigskip
+\begin{itemize} [•]
+	\item{\textbf{SRAM\_PGATE: Puts the SRAMs in Power-Off mode}}
+\end{itemize}
+0 = Do nothing.\\
+1 = Put SRAMs in Power-Off mode. During this mode, the accelerator cannot be used.
+
+%***************************************************** 0x400
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{ACC IFmap Feeder Config Register 0}} \label{sec:sauria_regs_9}
+\renewcommand{\contentsname}{ACC IFmap Feeder Config Register 0}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_9}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & ACC\_IFEEDER\_CFG[0] \\
+		\textbf{Offset:} & 0x400 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{2}{|c}{YLIM[1:0]} & \multicolumn{6}{|c|}{XSTEP} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{XSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}}
+            \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{XSTEP} & \multicolumn{7}{|c|}{XLIM} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{XLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}}
+            \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{XLIM: X-Axis Counter Limit}}
+\end{itemize}
+Limit value of the x-axis counter used in the IFmap Feeder. It can be determined as follows:
+
+\begin{equation}
+    \texttt{XLIM} = Y + (1 + K_{w_{Eff}} - (K_{w_{Eff}}\%2)) + (1 + (Y_{used} - 1) \cdot s)
+\end{equation}
+
+\vspace{3mm}
+To optimize the performance of convolutions with 1x1 kernel shape, this value can be alternatively
+configured as:
+\begin{equation}
+\texttt{XLIM} = Y_{used}
+\end{equation}
+If and only if, the following conditions apply:
+\begin{itemize}
+    \item $K_w = K_h = d = s = 1$
+    \item $C_{in}\%Y=0$
+    \item $Y_{used}=Y$
+\end{itemize}
+\bigskip
+\begin{itemize} [•]
+	\item{\textbf{XSTEP: X-Axis Counter Step}}
+\end{itemize}
+Step value of the x-axis counter used in the IFmap Feeder. This value can be determined as follows:
+\begin{equation}
+\texttt{XSTEP} = Y
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{YLIM: Y-Axis Counter Limit}}
+\end{itemize}
+Limit value of the y-axis counter used in the IFmap Feeder. It can be determined as follows:
+\begin{equation}
+\texttt{YLIM} = W_{in} \cdot K_{h_{Eff}}
+\end{equation}
+
+%***************************************************** 0x404
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{ACC IFmap Feeder Config Register 1}} \label{sec:sauria_regs_10}
+\renewcommand{\contentsname}{ACC IFmap Feeder Config Register 1}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_10}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & ACC\_IFEEDER\_CFG[1] \\
+		\textbf{Offset:} & 0x404 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{4}{|c}{CHLIM[3:0]} & \multicolumn{4}{|c|}{YSTEP} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{YSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}}
+            \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{3}{|c}{YSTEP} & \multicolumn{5}{|c|}{YLIM[14:2]} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{YLIM[14:2]} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{YLIM (continued): Y-Axis Counter Limit}}
+\end{itemize}
+Limit value of the y-axis counter used in the IFmap Feeder. It can be determined as follows:
+\addtocounter{equation}{-1}
+\begin{equation}
+\texttt{YLIM} = W_{in} \cdot K_{h_{Eff}}
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{YSTEP: Y-Axis Counter Step}}
+\end{itemize}
+Step value of the y-axis counter used in the IFmap Feeder. This value can be determined as follows:
+\begin{equation}
+\texttt{YSTEP} = W_{in} \cdot d
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{CHLIM: Channel-Axis Counter Limit}}
+\end{itemize}
+Limit value of the channel-axis counter used in the IFmap Feeder. It can be determined as follows:
+\begin{equation}
+\texttt{CHLIM} = W_{in} \cdot H_{in} \cdot C_{in}
+\end{equation}
+
+%***************************************************** 0x408
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{ACC IFmap Feeder Config Register 2}} \label{sec:sauria_regs_11}
+\renewcommand{\contentsname}{ACC IFmap Feeder Config Register 2}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_11}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & ACC\_IFEEDER\_CFG[2] \\
+		\textbf{Offset:} & 0x408 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{6}{|c}{TXLIM[5:0]} & \multicolumn{2}{|c|}{CHSTEP} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{CHSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{5}{|c}{CHSTEP} & \multicolumn{3}{|c|}{CHLIM[14:4]} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}}  \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{CHLIM[14:4]} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{CHLIM (continued): Channel-Axis Counter Limit}}
+\end{itemize}
+Limit value of the channel-axis counter used in the IFmap Feeder. It can be determined as follows:
+\addtocounter{equation}{-1}
+\begin{equation}
+\texttt{CHLIM} = W_{in} \cdot H_{in} \cdot C_{in}
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{CHSTEP: Channel-Axis Counter Step}}
+\end{itemize}
+Step value of the channel-axis counter used in the IFmap Feeder. It can be determined as follows:
+\begin{equation}
+\texttt{CHSTEP} = W_{in} \cdot H_{in}
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{TXLIM: Tiling X-Axis Counter Limit}}
+\end{itemize}
+Limit value of the tiling x-axis counter used in the IFmap Feeder. It can be determined as follows:
+\begin{equation}
+\texttt{TXLIM} = s \cdot Y_{used} \cdot \left \lceil \frac{W_{out}}{Y_{used}} \right \rceil
+\end{equation}
+
+%***************************************************** 0x40C
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{ACC IFmap Feeder Config Register 3}} \label{sec:sauria_regs_12}
+\renewcommand{\contentsname}{ACC IFmap Feeder Config Register 3}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_12}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & ACC\_IFEEDER\_CFG[3] \\
+		\textbf{Offset:} & 0x40C \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{TYLIM[7:0]} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{TXSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{7}{|c}{TXSTEP} & \multicolumn{1}{|M{16mm}|}{TXLIM [14:6]} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}}  \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{TXLIM[14:6]} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{TXLIM (continued): Tiling X-Axis Counter Limit}}
+\end{itemize}
+Limit value of the tiling x-axis counter used in the IFmap Feeder. It can be determined as follows:
+\addtocounter{equation}{-1}
+\begin{equation}
+\texttt{TXLIM} = s \cdot Y_{used} \cdot \left \lceil \frac{W_{out}}{Y_{used}} \right \rceil
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{TXSTEP: Tiling X-Axis Counter Step}}
+\end{itemize}
+Step value of the tiling x-axis counter used in the IFmap Feeder. It can be determined as follows:
+\begin{equation}
+\texttt{TXSTEP} = s \cdot Y_{used}
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{TYLIM: Tiling Y-Axis Counter Limit}}
+\end{itemize}
+Limit value of the tiling y-axis counter used in the IFmap Feeder. It can be determined as follows:
+\begin{equation}
+\texttt{TYLIM} = s \cdot W_{in} \cdot H_{out}
+\end{equation}
+
+%***************************************************** 0x410
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{ACC IFmap Feeder Config Register 4}} \label{sec:sauria_regs_13}
+\renewcommand{\contentsname}{ACC IFmap Feeder Config Register 4}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_13}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & ACC\_IFEEDER\_CFG[4] \\
+		\textbf{Offset:} & 0x410 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{DIL\_PAT[9:0]} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{2}{|c}{DIL\_PAT[9:0]} & \multicolumn{6}{|c|}{TYSTEP} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{TYSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{TYSTEP} & \multicolumn{7}{|c|}{TYLIM[14:8]} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{TYLIM (continued): Tiling Y-Axis Counter Limit}}
+\end{itemize}
+Limit value of the tiling y-axis counter used in the IFmap Feeder. It can be determined as follows:
+\addtocounter{equation}{-1}
+\begin{equation}
+\texttt{TYLIM} = s \cdot W_{in} \cdot H_{out}
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{TYSTEP: Tiling Y-Axis Counter Step}}
+\end{itemize}
+Limit value of the tiling y-axis counter used in the IFmap Feeder. It can be determined as follows:
+\begin{equation}
+\texttt{TYSTEP} = s \cdot W_{in}
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{DIL\_PAT: Dilation Pattern}}
+\end{itemize}
+64-bit pattern that fully describes the x-axis component of the convolution kernel, including the
+dilation coefficient. For example:
+
+For $K_{W}=5$, $d=1$: \texttt{DIL\_PAT}=64'b1111100000000000000000000000000000000000000000000000000000000000 \\
+For $K_{W}=3$, $d=6$: \texttt{DIL\_PAT}=64'b1000001000001000000000000000000000000000000000000000000000000000
+
+Besides the typical regular patterns that dilated convolutions can span, SAURIA can support any
+arbitrary kernel pattern that can be described in this way.
+
+%***************************************************** 0x414
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{ACC IFmap Feeder Config Register 5}} \label{sec:sauria_regs_14}
+\renewcommand{\contentsname}{ACC IFmap Feeder Config Register 5}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_14}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & ACC\_IFEEDER\_CFG[5] \\
+		\textbf{Offset:} & 0x414 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{DIL\_PAT[41:10]} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{DIL\_PAT[41:10]} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{DIL\_PAT[41:10]} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{DIL\_PAT[41:10]} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{DIL\_PAT (continued): Dilation Pattern}}
+\end{itemize}
+64-bit pattern that fully describes the x-axis component of the convolution kernel, including the
+dilation coefficient. For example:
+
+For $K_{W}=5$, $d=1$: \texttt{DIL\_PAT}=64'b1111100000000000000000000000000000000000000000000000000000000000 \\
+For $K_{W}=3$, $d=6$: \texttt{DIL\_PAT}=64'b1000001000001000000000000000000000000000000000000000000000000000
+
+Besides the typical regular patterns that dilated convolutions can span, SAURIA can support any
+arbitrary kernel pattern that can be described in this way.
+
+%***************************************************** 0x418
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{ACC IFmap Feeder Config Register 6}} \label{sec:sauria_regs_15}
+\renewcommand{\contentsname}{ACC IFmap Feeder Config Register 6}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_15}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & ACC\_IFEEDER\_CFG[6] \\
+		\textbf{Offset:} & 0x418 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{2}{|c}{LWOFFS0[1:0]} & \multicolumn{6}{|c|}{ROWS\_ACTIVE} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{2}{|c}{ROWS\_ACTIVE} & \multicolumn{6}{|c|}{DIL\_PAT[63:42]} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{DIL\_PAT[63:42]} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{DIL\_PAT[63:42]} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{DIL\_PAT (continued): Dilation Pattern}}
+\end{itemize}
+64-bit pattern that fully describes the x-axis component of the convolution kernel, including the
+dilation coefficient. For example:
+
+For $K_{W}=5$, $d=1$: \texttt{DIL\_PAT}=64'b1111100000000000000000000000000000000000000000000000000000000000 \\
+For $K_{W}=3$, $d=6$: \texttt{DIL\_PAT}=64'b1000001000001000000000000000000000000000000000000000000000000000
+
+Besides the typical regular patterns that dilated convolutions can span, SAURIA can support any
+arbitrary kernel pattern that can be described in this way.
+\bigskip
+
+\begin{itemize} [•]
+	\item{\textbf{ROWS\_ACTIVE: Active Array Rows}}
+\end{itemize}
+Rows of the Systolic Array that are being used for computation, in a one-hot encoding. For example,
+if only 4 rows of 8 are used, \texttt{ROWS\_ACTIVE}=8'b0000\_1111.
+\bigskip
+\begin{itemize} [•]
+	\item{\textbf{LWOFFS0: Local Word Offset - Row 0}}
+\end{itemize}
+Local word offset for Row 0. For inactive rows, it may be left at \texttt{0}. Otherwise, it can be
+determined as:
+\begin{equation}
+\texttt{LWOFFS0} = 0
+\end{equation}
+
+%***************************************************** 0x41C
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{ACC IFmap Feeder Config Register 7}} \label{sec:sauria_regs_16}
+\renewcommand{\contentsname}{ACC IFmap Feeder Config Register 7}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_16}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & ACC\_IFEEDER\_CFG[7] \\
+		\textbf{Offset:} & 0x41C \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{2}{|c}{LWOFFS4[1:0]} & \multicolumn{6}{|c|}{LWOFFS3} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{2}{|c}{LWOFFS3} & \multicolumn{6}{|c|}{LWOFFS2} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{2}{|c}{LWOFFS2} & \multicolumn{6}{|c|}{LWOFFS1} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{2}{|c}{LWOFFS1} & \multicolumn{6}{|c|}{LWOFFS0[7:2]} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{LWOFFS0 (continued): Local Word Offset - Row 0}}
+\end{itemize}
+Local word offset for Row 0. For inactive rows, it may be left at \texttt{0}. Otherwise, it can be
+determined as:
+\addtocounter{equation}{-1}
+\begin{equation}
+\texttt{LWOFFS0} = 0
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{LWOFFS1: Local Word Offset - Row 1}}
+\end{itemize}
+Local word offset for Row 1. For inactive rows, it may be left at \texttt{0}. Otherwise, it can be
+determined as:
+\begin{equation}
+\texttt{LWOFFS1} = s
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{LWOFFS2: Local Word Offset - Row 2}}
+\end{itemize}
+Local word offset for Row 2. For inactive rows, it may be left at \texttt{0}. Otherwise, it can be
+determined as:
+\begin{equation}
+\texttt{LWOFFS2} = 2 \cdot s
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{LWOFFS3: Local Word Offset - Row 3}}
+\end{itemize}
+Local word offset for Row 3. For inactive rows, it may be left at \texttt{0}. Otherwise, it can be
+determined as:
+\begin{equation}
+\texttt{LWOFFS3} = 3 \cdot s
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{LWOFFS4: Local Word Offset - Row 4}}
+\end{itemize}
+Local word offset for Row 4. For inactive rows, it may be left at \texttt{0}. Otherwise, it can be
+determined as:
+\begin{equation}
+\texttt{LWOFFS4} = 4 \cdot s
+\end{equation}
+
+%***************************************************** 0x420
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{ACC IFmap Feeder Config Register 8}} \label{sec:sauria_regs_17}
+\renewcommand{\contentsname}{ACC IFmap Feeder Config Register 8}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_17}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & ACC\_IFEEDER\_CFG[8] \\
+		\textbf{Offset:} & 0x420 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{6}{|c|}{LWOFFS7} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{2}{|c}{LWOFFS7} & \multicolumn{6}{|c|}{LWOFFS6} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{2}{|c}{LWOFFS6} & \multicolumn{6}{|c|}{LWOFFS5} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{2}{|c}{LWOFFS5} & \multicolumn{6}{|c|}{LWOFFS4[7:2]} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{LWOFFS4 (continued): Local Word Offset - Row 4}}
+\end{itemize}
+Local word offset for Row 4. For inactive rows, it may be left at \texttt{0}. Otherwise, it can be
+determined as:
+\addtocounter{equation}{-1}
+\begin{equation}
+\texttt{LWOFFS4} = 4 \cdot s
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{LWOFFS5: Local Word Offset - Row 5}}
+\end{itemize}
+Local word offset for Row 5. For inactive rows, it may be left at \texttt{0}. Otherwise, it can be
+determined as:
+\begin{equation}
+\texttt{LWOFFS5} = 5 \cdot s
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{LWOFFS6: Local Word Offset - Row 6}}
+\end{itemize}
+Local word offset for Row 6. For inactive rows, it may be left at \texttt{0}. Otherwise, it can be
+determined as:
+\begin{equation}
+\texttt{LWOFFS6} = 6 \cdot s
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{LWOFFS7: Local Word Offset - Row 7}}
+\end{itemize}
+Local word offset for Row 7. For inactive rows, it may be left at \texttt{0}. Otherwise, it can be
+determined as:
+\begin{equation}
+\texttt{LWOFFS7} = 7 \cdot s
+\end{equation}
+
+%***************************************************** 0x600
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{ACC Weight Fetcher Config Register 0}} \label{sec:sauria_regs_18}
+\renewcommand{\contentsname}{ACC Weight Fetcher Config Register 0}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_18}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & ACC\_WFETCH\_CFG[0] \\
+		\textbf{Offset:} & 0x600 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{2}{|c}{KLIM[1:0]} & \multicolumn{6}{|c|}{WSTEP} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{WSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}}
+            \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{WSTEP} & \multicolumn{7}{|c|}{WLIM} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}}  \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{WLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}}
+            \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{WLIM: Reducible Weights Counter Limit}}
+\end{itemize}
+Limit value of the weight counter used in the Weight Fetcher, encompassing all reducible dimensions of
+the weight tensor. It can be determined as follows:
+\begin{equation}
+\texttt{WLIM} = K_w \cdot K_h \cdot C_{in} \cdot C_{out}
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{WSTEP: Reducible Weights Counter Step}}
+\end{itemize}
+Step value of the weight counter used in the Weight Fetcher, encompassing all reducible dimensions of
+the weight tensor. It can be determined as follows:
+\begin{equation}
+\texttt{WSTEP} = C_{out}
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{KLIM: Output Channel-Axis Counter Limit}}
+\end{itemize}
+Limit value of the output channel-axis counter used in the Weight Fetcher. It can be determined as
+follows:
+\begin{equation}
+\texttt{KLIM} = X + 1
+\end{equation}
+
+To optimize the performance of convolutions or fully connected operations, this value can be
+alternatively configured as:
+\begin{equation}
+\texttt{KLIM} = 1
+\end{equation}
+If and only if, the following conditions apply:
+\begin{itemize}
+    \item $C_{out}\%X=0$
+    \item $X_{used}=X$
+    \item \textbf{WALIGNED} bit from \hyperref[sec:sauria_regs_21]{ACC\_WFETCH\_CFG[3]} set to
+        \texttt{1}
+\end{itemize}
+
+%***************************************************** 0x604
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{ACC Weight Fetcher Config Register 1}} \label{sec:sauria_regs_19}
+\renewcommand{\contentsname}{ACC Weight Fetcher Config Register 1}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_19}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & ACC\_WFETCH\_CFG[1] \\
+		\textbf{Offset:} & 0x604 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{4}{|c}{TKLIM[3:0]} & \multicolumn{4}{|c|}{KSTEP} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{KSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{3}{|c}{KSTEP} & \multicolumn{5}{|c|}{KLIM[14:2]} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}}  \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{KLIM[14:2]} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{KLIM (continued): Output Channel-Axis Counter Limit}}
+\end{itemize}
+Limit value of the output channel-axis counter used in the Weight Fetcher. It can be determined as
+follows:
+\addtocounter{equation}{-2}
+\begin{equation}
+\texttt{KLIM} = X + 1
+\end{equation}
+
+To optimize the performance of convolutions or fully connected operations, this value can be
+alternatively configured as:
+\begin{equation}
+\texttt{KLIM} = 1
+\end{equation}
+If and only if, the following conditions apply:
+\begin{itemize}
+    \item $C_{out}\%X=0$
+    \item $X_{used}=X$
+    \item \textbf{WALIGNED} bit from \hyperref[sec:sauria_regs_21]{ACC\_WFETCH\_CFG[3]} set to
+        \texttt{1}
+\end{itemize}
+\bigskip
+\begin{itemize} [•]
+	\item{\textbf{KSTEP: Output Channel-Axis Counter Step}}
+\end{itemize}
+Step value of the output channel-axis counter used in the Weight Fetcher. It can be determined as
+follows:
+\begin{equation}
+\texttt{KSTEP} = X
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{TKLIM: Tiling Output Channel-Axis Counter Limit}}
+\end{itemize}
+Limit value of the tiling output channel-axis counter used in the Weight Fetcher. It can be
+determined as follows:
+\begin{equation}
+\texttt{TKLIM} = C_{out}
+\end{equation}
+
+%***************************************************** 0x608
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{ACC Weight Fetcher Config Register 2}} \label{sec:sauria_regs_20}
+\renewcommand{\contentsname}{ACC Weight Fetcher Config Register 2}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_20}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & ACC\_WFETCH\_CFG[2] \\
+		\textbf{Offset:} & 0x608 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{6}{|c}{COLS\_ACTIVE[5:0]} & \multicolumn{2}{|c|}{TKSTEP} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{TKSTEP} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{5}{|c}{TKSTEP} & \multicolumn{3}{|c|}{TKLIM[14:4]} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{TKLIM[14:4]} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{TKLIM (continued): Tiling Output Channel-Axis Counter Limit}}
+\end{itemize}
+Limit value of the tiling output channel-axis counter used in the Weight Fetcher. It can be
+determined as follows:
+\addtocounter{equation}{-1}
+\begin{equation}
+\texttt{TKLIM} = C_{out}
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{TKSTEP: Tiling Output Channel-Axis Counter Step}}
+\end{itemize}
+Step value of the tiling output channel-axis counter used in the Weight Fetcher. It can be
+determined as follows
+\begin{equation}
+\texttt{TKSTEP} = X_{used}
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{COLS\_ACTIVE: Active Array Columns}}
+\end{itemize}
+Columns of the Systolic Array that are being used for computation, in a one-hot encoding. For
+example, if only 8 columns of 16 are used, \texttt{COLS\_ACTIVE}=16'b0000\_0000\_1111\_1111.
+
+%***************************************************** 0x60C
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{ACC Weight Fetcher Config Register 3}} \label{sec:sauria_regs_21}
+\renewcommand{\contentsname}{ACC Weight Fetcher Config Register 3}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_21}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & ACC\_WFETCH\_CFG[3] \\
+		\textbf{Offset:} & 0x60C \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{W-ALIGNED} &
+            \multicolumn{2}{|c|}{COLS\_ACTIVE[15:6]} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{COLS\_ACTIVE[15:6]} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{COLS\_ACTIVE (continued): Active Array Columns}}
+\end{itemize}
+Columns of the Systolic Array that are being used for computation, in a one-hot encoding. For
+example, if only 8 columns of 16 are used, \texttt{COLS\_ACTIVE}=16'b0000\_0000\_1111\_1111.
+\bigskip
+\begin{itemize} [•]
+	\item{\textbf{WALIGNED: Aligned Weights Flag}}
+\end{itemize}
+Setting this bit to \texttt{1} indicates to the Weight Fetcher that the output channel dimension of
+the Weights tensor is aligned in the accelerator memory. This improves the performance of the
+accelerator. This happens when the following conditions are met:
+\begin{itemize}
+    \item $C_{out}\%X=0$
+    \item $X_{used}=X$
+\end{itemize}
+
+When this bit is set to \texttt{1}, \textbf{KLIM} from
+\hyperref[sec:sauria_regs_18]{ACC\_WFETCH\_CFG[0-1]} needs to be \textbf{KLIM=1}.
+
+%***************************************************** 0x800
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{ACC PSM Config Register 0}} \label{sec:sauria_regs_22}
+\renewcommand{\contentsname}{ACC PSM Config Register 0}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_22}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & ACC\_PSM\_CFG[0] \\
+		\textbf{Offset:} & 0x800 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{2}{|c}{CXSTEP[1:0]} &
+            \multicolumn{6}{|c|}{CXLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}}
+            \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{CXLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}}
+            \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{CXLIM} & \multicolumn{7}{|c|}{NCONTEXTS} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{NCONTEXTS} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{NCONTEXTS: Number of Computation Contexts}}
+\end{itemize}
+Total number of computation contexts that must be processed. It can be determined as follows:
+\begin{equation}
+    \texttt{NCONTEXTS} = \frac{W_{out}}{Y_{used}} \cdot H_{out} \cdot \frac{C_{out}}{X_{used}}
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{CXLIM: PSum X-Axis Counter Limit}}
+\end{itemize}
+Limit value of the x-axis counter used in the Partial Sums Manager. It can be determined as follows:
+\begin{equation}
+\texttt{CXLIM} = Y + Y_{used}
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{CXSTEP: PSum X-Axis Counter Step}}
+\end{itemize}
+Step value of the x-axis counter used in the Partial Sums Manager. It can be determined as follows:
+\begin{equation}
+\texttt{CXSTEP} = Y
+\end{equation}
+
+%***************************************************** 0x804
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{ACC PSM Config Register 1}} \label{sec:sauria_regs_23}
+\renewcommand{\contentsname}{ACC PSM Config Register 1}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_23}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & ACC\_PSM\_CFG[1] \\
+		\textbf{Offset:} & 0x804 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{4}{|c}{CKSTEP[3:0]} & \multicolumn{4}{|c|}{CKLIM} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{CKLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}}
+            \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{3}{|c}{CKLIM} & \multicolumn{5}{|c|}{CXSTEP[14:2]} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{CXSTEP[14:2]} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}}
+            \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{CXSTEP (continued): PSum X-Axis Counter Step}}
+\end{itemize}
+Step value of the x-axis counter used in the Partial Sums Manager. It can be determined as follows:
+\addtocounter{equation}{-1}
+\begin{equation}
+\texttt{CXSTEP} = Y
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{CKLIM: PSum Channel-Axis Counter Limit}}
+\end{itemize}
+Limit value of the channel-axis counter used in the Partial Sums Manager. It can be determined as
+follows:
+\begin{equation}
+\texttt{CKLIM} = W_{out} \cdot H_{out} \cdot X_{used}
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{CKSTEP: PSum Channel-Axis Counter Step}}
+\end{itemize}
+Step value of the channel-axis counter used in the Partial Sums Manager. It can be determined as
+follows:
+\begin{equation}
+\texttt{CKSTEP} = W_{out} \cdot H_{out}
+\end{equation}
+
+%***************************************************** 0x808
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{ACC PSM Config Register 2}} \label{sec:sauria_regs_24}
+\renewcommand{\contentsname}{ACC PSM Config Register 2}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_24}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & ACC\_PSM\_CFG[2] \\
+		\textbf{Offset:} & 0x808 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{6}{|c}{TCXYSTEP[5:0]} & \multicolumn{2}{|c|}{TCXYLIM} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{TCXYLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{5}{|c}{TCXYLIM} & \multicolumn{3}{|c|}{CKSTEP[14:4]} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{CKSTEP[14:4]} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{CKSTEP (continued): PSum Channel-Axis Counter Step}}
+\end{itemize}
+Step value of the channel-axis counter used in the Partial Sums Manager. It can be determined as
+follows:
+\addtocounter{equation}{-1}
+\begin{equation}
+\texttt{CKSTEP} = W_{out} \cdot H_{out}
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{TCXYLIM: Tiling PSum X/Y-Axis Counter Limit}}
+\end{itemize}
+Limit value of the tiling x/y-axis counter used in the Partial Sums Manager (spanning both the x and
+y tiling spatial dimensions). It can be determined as follows:
+\begin{equation}
+\texttt{TCXYLIM} = W_{out} \cdot H_{out}
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{TCXYSTEP: Tiling PSum X/Y-Axis Counter Step}}
+\end{itemize}
+Step value of the tiling x/y-axis counter used in the Partial Sums Manager (spanning both the x and
+y tiling spatial dimensions). It can be determined as follows:
+\begin{equation}
+\texttt{TCXYSTEP} = Y_{used}
+\end{equation}
+
+%***************************************************** 0x80C
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{ACC PSM Config Register 3}} \label{sec:sauria_regs_25}
+\renewcommand{\contentsname}{ACC PSM Config Register 3}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_25}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & ACC\_PSM\_CFG[3] \\
+		\textbf{Offset:} & 0x80C \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{TCKSTEP[7:0]} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{TCKLIM} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{7}{|c}{TCKLIM} & \multicolumn{1}{|M{16mm}|}{TCXY-STEP [14:6]} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{TCXYSTEP[14:6]} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline
+            \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+    \item{\textbf{TCXYSTEP (continued): Tiling PSum X/Y-Axis Counter Step}}
+\end{itemize}
+Step value of the tiling x/y-axis counter used in the Partial Sums Manager (spanning both the x and
+y tiling spatial dimensions). It can be determined as follows:
+\addtocounter{equation}{-1}
+\begin{equation}
+\texttt{TCXYSTEP} = Y_{used}
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{TCKLIM: Tiling PSum Channel-Axis Counter Limit}}
+\end{itemize}
+Limit value of the tiling channel-axis counter used in the Partial Sums Manager. It can be
+determined as follows:
+\begin{equation}
+\texttt{TCKLIM} = W_{out} \cdot H_{out} \cdot C_{out}
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{TCKSTEP: Tiling PSum Channel-Axis Counter Step}}
+\end{itemize}
+Step value of the tiling channel-axis counter used in the Partial Sums Manager. It can be determined
+as follows:
+\begin{equation}
+\texttt{TCKSTEP} = W_{out} \cdot H_{out} \cdot X_{used}
+\end{equation}
+
+%***************************************************** 0x810
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_regs]{ACC PSM Config Register 4}} \label{sec:sauria_regs_26}
+\renewcommand{\contentsname}{ACC PSM Config Register 4}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_regs_26}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & ACC\_PSM\_CFG[4] \\
+		\textbf{Offset:} & 0x810 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+            &&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{PRE-LOAD\_EN} & \multicolumn{7}{|c|}{NINACT\_COLS} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{NINACT\_ COLS} & \multicolumn{7}{|c|}{TCKSTEP[14:8]} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{TCKSTEP (continued): Tiling PSum Channel-Axis Counter Step}}
+\end{itemize}
+Step value of the tiling channel-axis counter used in the Partial Sums Manager. It can be determined
+as follows:
+\addtocounter{equation}{-1}
+\begin{equation}
+\texttt{TCKSTEP} = W_{out} \cdot H_{out} \cdot X_{used}
+\end{equation}
+\envskip
+\begin{itemize} [•]
+	\item{\textbf{NINACT\_COLS: Number of Inactive Array Columns}}
+\end{itemize}
+Number of Inactive Array Columns, as an integer (not one-hot-encoded).
+\bigskip
+\begin{itemize} [•]
+	\item{\textbf{PRELOAD\_EN: Enable Pre-Loading Initial Partial-Sums}}
+\end{itemize}
+0 = Array Accumulators initialized at 0. Pre-Load phase skipped.\\
+1 = Array Accumulators initialized with the contents of the Partial Sums SRAM at the start of the
+computation.\\
+Skipping the preload phase can improve the accelerator performance in some scenarios.
+
+%***************************************************** SRAMS
+\newpage
+\subsection*{Non-cached Internal Memory Address Mapping} \label{sec:sauria_additional_addresses}
+\subsubsection{IFMaps Memory} \label{sec:ifm_memory}
+\begin{table} [H]
+	\label{tab:ifm_memory}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & IFMAPS\_MEM \\
+		\textbf{Offset:} & 0x10000 - 0x17FFF \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & N/A
+	\end{tabular}
+\end{table}
+
+Direct non-cached access to the IFmaps Memory (a.k.a. SRAMA), intended mainly for debugging
+purposes. Only the currently externally available memory (according to the double-buffering state)
+is accessible. The double-buffering state can be switched by setting to \texttt{1} the
+\textbf{MEM\_SWITCH} bit of \hyperref[sec:sauria_regs_0]{MAIN\_CTRL}.
+
+\bigskip\bigskip
+\subsubsection{Weights Memory} \label{sec:wei_memory}
+\begin{table} [H]
+	\label{tab:wei_memory}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & WEIGHTS\_MEM \\
+		\textbf{Offset:} & 0x20000 - 0x27FFF \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & N/A
+	\end{tabular}
+\end{table}
+
+Direct non-cached access to the Weights Memory (a.k.a. SRAMB), intended mainly for debugging
+purposes. Only the currently externally available memory (according to the double-buffering state)
+is accessible. The double-buffering state can be switched by setting to \texttt{1} the
+\textbf{MEM\_SWITCH} bit of \hyperref[sec:sauria_regs_0]{MAIN\_CTRL}.
+
+\bigskip\bigskip
+\subsubsection{PSUMS Memory} \label{sec:psm_memory}
+\begin{table} [H]
+	\label{tab:psm_memory}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & PSUMS\_MEM \\
+		\textbf{Offset:} & 0x30000 - 0x37FFF \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & N/A
+	\end{tabular}
+\end{table}
+
+Direct non-cached access to the Partial-Sums Memory (a.k.a. SRAMC), intended mainly for debugging
+purposes. Only the currently externally available memory (according to the double-buffering state)
+is accessible. The double-buffering state can be switched by setting to \texttt{1} the
+\textbf{MEM\_SWITCH} bit of \hyperref[sec:sauria_regs_0]{MAIN\_CTRL}.
+
+% -------------------------------------------------------------------------
+\newpage
+
+\tocless\subsection{\hyperref[sec:Memories]{ReDMA Register Mapping} \label{sec:sauria_dma_regs}}
+\renewcommand{\contentsname}{uDMA Register Mapping}
+\addcontentsline{toc}{subsection}{\protect\numberline{\thesubsection}\contentsname}
+
+\begin{table}[H]
+    \begin{tabular}{lll}
+        \textbf{Region Offset:} & & 0x4600\_0000 \\
+        \textbf{Region Mask:}   & & 0xFFFF\_FFC0 \\
+    \end{tabular}
+\end{table}
+
+\vspace{3mm}
+
+\rowcolors{2}{white}{}
+\begin{table}[H]
+	\label{tab:sauria_dma_register_summary}
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{|M{15mm}|m{43mm}|M{40.5mm}|M{20mm}|M{22mm}|}
+			\hline
+			\textbf{Offset} & \textbf{Register} & \textbf{Name} & \textbf{Access} & \textbf{Reset} \\ \hline
+            0x0 & \hyperref[sec:sauria_dma_regs_0]{Control Register} &
+            \hyperref[sec:sauria_dma_regs_0]{CONTROL} & Write-only & 0x0000\_0000 \\ \hline
+            0x4 & \hyperref[sec:sauria_dma_regs_1]{Interrupt Enable} &
+            \hyperref[sec:sauria_dma_regs_1]{INTR\_ENA} & Read-write & 0x0000\_0000  \\ \hline
+            0xC & \hyperref[sec:sauria_dma_regs_2]{Interrupt Status} &
+            \hyperref[sec:sauria_dma_regs_2]{INTR\_STATUS} & Read-write & 0x0000\_0000 \\ \hline
+            0x10 & \hyperref[sec:sauria_dma_regs_3]{Reader Start Address} &
+            \hyperref[sec:sauria_dma_regs_3]{READ\_START\_ADDR} & Read-write & 0x0000\_0000 \\
+            \hline
+            0x20 & \hyperref[sec:sauria_dma_regs_4]{Writer Start Address} &
+            \hyperref[sec:sauria_dma_regs_4]{WRITE\_START\_ADDR} & Read-write & 0x0000\_0000 \\
+            \hline
+            0x30 & \hyperref[sec:sauria_dma_regs_5]{Bytes-To-Transfer} &
+            \hyperref[sec:sauria_dma_regs_5]{BTT} & Read-write & 0x0000\_0000 \\ \hline
+		\end{tabular}
+		\caption{\raggedright{ReDMA Register Mapping}}
+	\end{adjustwidth}
+\end{table}
+\rowcolors{2}{white}{white}
+
+% ***************************************************** 0x0
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_dma_regs]{Control Register}} \label{sec:sauria_dma_regs_0}
+\renewcommand{\contentsname}{Control Register}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_dma_regs_0}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & CONTROL \\
+		\textbf{Offset:} & 0x0 \\
+		\textbf{Access:} & Write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{WRITE\_ ZERO}&
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{WRITER\_ START} & \multicolumn{1}{|M{16mm}|}{READER\_ START} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{READER\_START [self-cleared]: Starts the reader engine}}
+\end{itemize}
+0 = Reader Engine Idle.\\
+1 = Reader Engine Starts issuing Read Transactions.\\
+This bit is automatically cleared one clock cycle after being set.
+\bigskip
+\begin{itemize} [•]
+	\item{\textbf{WRITER\_START [self-cleared]: Starts the writer engine}}
+\end{itemize}
+0 = Writer Engine Idle.\\
+1 = Writer Engine Starts issuing Write Transactions.\\
+This bit is automatically cleared one clock cycle after being set.
+\bigskip
+\begin{itemize} [•]
+	\item{\textbf{WRITE\_ZERO: The ReDMA will write constant zeros to the destination}}
+\end{itemize}
+0 = Normal operation.\\
+1 = ReDMA ignores the Reader Engine and writes zeros to all destination addresses.\\
+This feature can be used to initialize memory regions to zero.
+
+% ***************************************************** 0x4
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_dma_regs]{Interrupt Enable Register}} \label{sec:sauria_dma_regs_1}
+\renewcommand{\contentsname}{Interrupt Enable Register}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_dma_regs_1}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & INTERRUPT\_ENABLE \\
+		\textbf{Offset:} & 0x4 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}|}{WRITER\_ IEN} & \multicolumn{1}{|M{16mm}|}{READER\_ IEN} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{READER\_IEN: Reader Interrupt Enable}}
+\end{itemize}
+When set to \texttt{1}, enables the reader engine to raise an interrupt when it finishes all read
+transactions.
+\bigskip
+\begin{itemize} [•]
+	\item{\textbf{WRITER\_IEN: Writer Interrupt Enable}}
+\end{itemize}
+When set to \texttt{1}, enables the writer engine to raise an interrupt when it finishes all write
+transactions.
+
+% ***************************************************** 0xC
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_dma_regs]{Interrupt Status Register}} \label{sec:sauria_dma_regs_2}
+\renewcommand{\contentsname}{Interrupt Status Register}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_dma_regs_2}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & INTERRUPT\_STATUS \\
+		\textbf{Offset:} & 0xC \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}|}{-} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{-} & \multicolumn{1}{|M{16mm}}{-} &
+            \multicolumn{1}{|M{16mm}}{WRITER\_ INTR} & \multicolumn{1}{|M{16mm}|}{READER\_ INTR} &
+            \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{READER\_INTR [clear-on-write]: Reader Interrupt Status}}
+\end{itemize}
+0 = No reader interrupt raised.\\
+1 = Reader interrupt raised.
+
+It's behaviour is not affected by \textbf{READER\_IEN} signal of
+\hyperref[sec:sauria_dma_regs_0]{INTERRUPT\_ENABLE}. If interrupts are not enabled, they will not be
+raised, even if they are signalled here.
+
+This bit can be cleared by writing \texttt{1} to it.
+\bigskip
+\begin{itemize} [•]
+	\item{\textbf{WRITER\_INTR [clear-on-write]: Writer Interrupt Status}}
+\end{itemize}
+0 = No writer interrupt raised.\\
+1 = Writer interrupt raised.
+
+It's behaviour is not affected by \textbf{WRITER\_IEN} field of
+\hyperref[sec:sauria_dma_regs_0]{INTERRUPT\_ENABLE}. If interrupts are not enabled, they will not be
+raised, even if they are signalled here.
+
+This bit can be cleared by writing \texttt{1} to it.
+
+% ***************************************************** 0x10
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_dma_regs]{Reader Start Address Register}} \label{sec:sauria_dma_regs_3}
+\renewcommand{\contentsname}{Reader Start Address Register}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_dma_regs_3}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & READER\_START\_ADDRESS \\
+		\textbf{Offset:} & 0x10 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{READER\_START\_ADDR} & \multicolumn{1}{M{16mm}}{\phantom{1}
+            \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{READER\_START\_ADDR} & \multicolumn{1}{M{16mm}}{\phantom{1}
+            \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{READER\_START\_ADDR} & \multicolumn{1}{M{16mm}}{\phantom{1}
+            \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{READER\_START\_ADDR} & \multicolumn{1}{M{16mm}}{\phantom{1}
+            \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{READER\_START\_ADDR: Source Start Address}}
+\end{itemize}
+Start Address of the Memory Region to be accessed by the Reader Engine.
+
+% ***************************************************** 0x10
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_dma_regs]{Writer Start Address Register}} \label{sec:sauria_dma_regs_4}
+\renewcommand{\contentsname}{Writer Start Address Register}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_dma_regs_4}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & WRITER\_START\_ADDRESS \\
+		\textbf{Offset:} & 0x20 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+			\multicolumn{8}{|c|}{WRITER\_START\_ADDR} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+			\multicolumn{8}{|c|}{WRITER\_START\_ADDR} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+			\multicolumn{8}{|c|}{WRITER\_START\_ADDR} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+			\multicolumn{8}{|c|}{WRITER\_START\_ADDR} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}} \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{WRITER\_START\_ADDR: Destination Start Address}}
+\end{itemize}
+Start Address of the Memory Region to be accessed by the Writer Engine.
+
+% ***************************************************** 0x30
+\newpage
+\tocless\subsubsection{\hyperref[sec:sauria_dma_regs]{Bytes-To-Transfer Register}} \label{sec:sauria_dma_regs_5}
+\renewcommand{\contentsname}{Bytes-To-Transfer Register}
+\addcontentsline{toc}{subsubsection}{\protect\numberline{\thesubsubsection}\contentsname}
+\begin{table} [H]
+	\label{tab:sauria_dma_regs_5}
+	\raggedright
+	\begin{tabular}{@{\hspace{-0mm}}p{2cm}l}
+		\textbf{Name:} & BTT \\
+		\textbf{Offset:} & 0x30 \\
+		\textbf{Access:} & Read-write \\
+		\textbf{Reset:} & 0x0000\_0000
+	\end{tabular}
+\end{table}
+
+\begin{table}[H]
+	\begin{adjustwidth}{-0mm}{-0mm}
+		\raggedright
+		\begin{tabular}{M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}M{16mm}c@{}}
+			31 & 30 & 29 & 28 & 27 & 26 & 25 & 24 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{BTT} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}}
+            \\ \hhline{--------~}
+			&&&&&&& \\
+			23 & 22 & 21 & 20 & 19 & 18 & 17 & 16 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{BTT} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}}
+            \\ \hhline{--------~}
+			&&&&&&& \\
+			15 & 14 & 13 & 12 & 11 & 10 & 9 & 8 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{BTT} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}}
+            \\ \hhline{--------~}
+			&&&&&&& \\
+			7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 & \\ \hhline{--------~}
+            \multicolumn{8}{|c|}{BTT} & \multicolumn{1}{M{16mm}}{\phantom{1} \newline \phantom{2}}
+            \\ \hhline{--------~}
+		\end{tabular}
+	\end{adjustwidth}
+\end{table}
+
+\begin{itemize} [•]
+	\item{\textbf{BTT: Bytes-To-Transfer}}
+\end{itemize}
+Number of bytes to be transferred from the Source (Reader) Address region to the Destination
+(Writer) Address region.
+
+% -------------------------------------------------------------------------
+\newpage
+
+\appendix
+
+\section{Computation Mapping} \label{sec:computation_mapping}
+The systolic array at the core of SAURIA has an Output Stationary architecture that maps the x-axis
+of the PSum tensor to the array rows and its output channel-axis to the array columns, as depicted
+in \hyperref[fig:tensor_mapping]{Figure~\ref*{fig:tensor_mapping}}.
+
+\begin{figure}[H]
+    \centering
+    \includesvg[inkscapelatex=false, width=0.9\textwidth]{img/mapping.svg}
+    \caption{Mapping of the convolution computation in the systolic array}
+    \label{fig:tensor_mapping}
+\end{figure}
+
+In this setting, if the IFmaps tensor, Weight tensor and PSum tensor are denoted as $\textbf{I}$,
+$\textbf{W}$ and $\textbf{P}$ respectively, the SAURIA accelerator performs the following set of
+calculations:
+
+\begin{lstlisting}[caption={Computation performed by SAURIA.}, captionpos=t, language=Python, label=lst:dataflow]
+for y in [0..Hout]:                     // Tensor size y
+  for tx in [0..Wout/Y]:                // Tensor size x tiles
+    for tk in [0..Cout/X]:              // Output Channel tiles
+      for c in [0..Cin]:                // Input Channels
+        for j in [0..Kh]:               // Kernel size y
+          for i in [0..Kw]:             // Kernel size x
+            parfor ix in [0..Y]:        // Parallel in Array Y-dim
+              parfor ik in [0..X]:      // Parallel in Array X-dim
+
+                x = ix + Y*tx           // Current x index
+                k = ik + Y*tk           // Current out ch index
+
+                P[k][y][x] += I[c][s*y+d*j][s*x+d*i] * W[k][c][j][i]
+\end{lstlisting}
+
+As the first non-parallel loop is over an axis that only appears in the IFmaps and Weight tensors,
+the array dataflow is Output Stationary, meaning that the partial sums stay in-place in the
+processing elements (PEs) for several clock cycles, while the input and weight values change once
+per cycle.
+
+A \textbf{computation context} is defined as the set of MAC operations that can be performed without
+changing the partial sum indices (the partial sums stay stationary). During a computation context of
+SAURIA, the input and weight values are reduced as much as possible. The \textbf{reduction
+dimensions}, which can be traversed without changing the computation context, are the kernel width
+and height ($K_w$ and $K_h$) and the input channels ($C_{in}$). A \textbf{context switch} is the
+process of extracting the final, reduced partial sum values from the array PEs and inserting the
+initial preloads (or clearing the PE accumulators) to start a new computation context.
+
+If the shape of the output tensor ($C_{out}$x$H_{out}$x$W_{out}$) is larger than the array shape
+($X$x$1$x$Y$), several computation contexts will be needed. Each context will point to a different
+section of the tensor axes that will define the sub-tensor currently being processed in the array
+(see the cleared box over the PSum tensor in
+\hyperref[fig:tensor_mapping]{Figure~\ref*{fig:tensor_mapping}}. The process of managing these
+sub-tensors is called \textbf{tensor tiling} and each sub-tensor is called one \textbf{tile}.
+
+\subsection{Tiling Considerations}
+Tensor tiling is also used at a higher level of recursion when dealing with big tensors residing in
+main memory (as mentioned in \hyperref[sec:notation]{Section~\ref*{sec:notation}}), where a tile is
+equivalent to the tensor that fits in the SAURIA internal memories.
+
+The SAURIA accelerator only supports computing with homogeneous tile sizes, meaning the total size
+of the tensor axes subject to tiling ($W_{out}$ and $C_{out}$) \textbf{must be an integer multiple
+of the rows and columns used} ($Y_{used}$ and $X_{used}$). From this follows that optimal
+utilization can only be achieved when $W_{out}$ and $C_{out}$ are multiples of the total number of
+rows and columns of PEs present in the core.
+
+Similarly, when using SAURIA to compute convolutions in end-to-end mode, the shape of the full
+tensors must be an integer multiple of the shape of the local tensors used in the accelerator
+memories.
+
+\subsection{Computing Fully-Connected Layers}
+When computing \textbf{fully-connected layers}, the accelerator performs matrix-matrix
+multiplications instead of convolutions. As the matrix-matrix multiplication can be expressed as a
+particular case of a convolution. The equivalent convolution that yields the multiplication of a
+input matrix of size BxN with an NxM weight matrix is:
+
+\begin{itemize}
+    \item $K_w=K_h=d=s=1$
+    \item $W_{out}=W_{in}=B$
+    \item $H_{out}=H_{in}=1$
+    \item $C_{in}=N$
+    \item $C_{out}=M$
+\end{itemize}
+
+This scheme can also be used to bypass the internal on-the-fly im2col transformation of the
+accelerator, if the user wants to lower the convolutions off-chip using the CPU and then perform a
+simple matrix-matrix multiplication with SAURIA. In some cases, this improves the throughput of the
+accelerator, but handling the im2col off-chip adds a lot of overhead in terms of CPU operations and
+off-chip memory transactions, so the efficiency and throughput of the system will typically decrease
+a lot.
+
+% -------------------------------------------------------------------------
+\newpage
+
+\section{Tensor Storage} \label{sec:tensor_storage}
+\subsection*{\underline{WXfer\_op == 0}}
+The axes of the IFmap and PSums tensors are flattened in the order [$C$,$H$,$W$]
+( [ $T_{C_{in}}$,$T_{H_{in}}$,$T_{W_{in}}$ ] , [ $T_{C_{out}}$,$T_{H_{out}}$,$T_{W_{out}}$ ] ), with the
+width dimension ($W$) contiguous in memory. The axes of the Weight tensor are flattened in the order
+[$C$,$H$,$W$,$K$] ( [ $T_{C_{in}}$,$K_h$,$K_w$,$T_{C_{out}}$ ] ), with the output channel dimension
+($K$) contiguous in memory.
+
+\begin{figure}[H]
+    \centering
+    \includesvg[inkscapelatex=false, width=1\textwidth]{img/flattening.svg}
+    \caption{Mapping scheme for the IFmap (same as PSums) and Weight memories}
+    \label{fig:flattening}
+\end{figure}
+This flattening order is expected both in the full tensors stored in main memory and in the local
+tensors stored in SAURIA memories. In general, the SAURIA and main memory regions may not have
+the same memory alignment, especially between contiguous tensor rows or channels. The ReDMA engine
+handles this by realigning the data to accommodate the alignment of the memory regions.
+
+\subsection*{\underline{WXfer\_op == 1}}
+When tiling is applied to the K dimension of the tensor, transferring Weight tensor data from main
+memory to the local SAURIA weights memory can become highly inefficient. This results in significant
+ReDMA overhead and can drastically decrease accelerator performance. The weight transfer
+optimization (WXfer\_op) addresses this problem by changing the order in which the Weight tensor is
+flattened.
+
+\begin{figure}[H]
+    \centering
+    \includesvg[inkscapelatex=false, width=0.9\textwidth]{img/wxferop.svg}
+    \caption{Mapping scheme for the Weight memory when WXfer\_op == 1}
+    \label{fig:flattening_wxferop}
+\end{figure}
+
+The K dimension is split into two dimensions, k1 and k2. The dimension k1 is contiguous to memory
+and corresponds to the tile size applied along K, while k2 represents the number of tiles along K.
+The resulting weight tensor has the shape [$k2$,$C$,$H$,$W$,$k1$], where:
+\begin{equation} \label{eq:wxferop}
+k1 = C_{out}, \hspace{1cm} k2 = \frac{T_{C_{out}}}{C_{out}}
+\end{equation}
+
+\end{document}
